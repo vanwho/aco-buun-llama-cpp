@@ -7,6 +7,7 @@
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
+#include "ggml-kv-query-probes.h"
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
@@ -1454,9 +1455,17 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
+    "KV_PAGE_SELECT",
+    "KV_PAGE_RANK",
+    "KV_PAGE_RERANK",
+    "KV_PAGE_MASS",
+    "KV_QUERY_ACCUMULATE",
+    "KV_QUERY_PROBES",
+    "KV_PAGE_SUMMARY",
+    "KV_PACK",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1575,9 +1584,17 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+    "kv_page_select(q, bounds, metadata, resident, query)",
+    "kv_page_rank(q, bounds, metadata, resident, query, probes, validity)",
+    "kv_page_rerank(probes, keys, descriptors, identity, validity, state)",
+    "kv_page_mass(state, descriptors, identity, validity)",
+    "kv_query_accumulate(q, positions, sum, count, control)",
+    "kv_query_probes(q, positions, probes, validity, control)",
+    "kv_page_summary(k, metadata, catalogue)",
+    "kv_pack(source, destination, pages)",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -4031,6 +4048,38 @@ struct ggml_tensor * ggml_cpy(
     return ggml_cpy_impl(ctx, a, b);
 }
 
+struct ggml_tensor * ggml_kv_pack(
+        struct ggml_context * ctx,
+        struct ggml_tensor * source,
+        struct ggml_tensor * destination,
+        struct ggml_tensor * pages,
+        int32_t page_tokens) {
+    GGML_ASSERT(source != NULL && destination != NULL && pages != NULL);
+    GGML_ASSERT(page_tokens > 0);
+    GGML_ASSERT(source->type == destination->type);
+    GGML_ASSERT(source->ne[0] == destination->ne[0] && source->ne[1] == destination->ne[1]);
+    GGML_ASSERT(source->ne[3] == 1 && destination->ne[3] == 1);
+    GGML_ASSERT(source->nb[0] == ggml_type_size(source->type));
+    GGML_ASSERT(source->nb[1] == ggml_row_size(source->type, source->ne[0]));
+    GGML_ASSERT(source->nb[2] == source->nb[1] * source->ne[1]);
+    GGML_ASSERT(destination->nb[0] == ggml_type_size(destination->type));
+    GGML_ASSERT(destination->nb[1] == ggml_row_size(destination->type, destination->ne[0]));
+    GGML_ASSERT(destination->nb[2] == destination->nb[1] * destination->ne[1]);
+    GGML_ASSERT(destination->ne[2] % page_tokens == 0);
+    GGML_ASSERT(pages->type == GGML_TYPE_I32 && pages->ne[0] == 2 &&
+            pages->ne[1] == destination->ne[2] / page_tokens && pages->ne[2] == 1 && pages->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(pages));
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, destination);
+    ggml_format_name(result, "%s (kv pack)", destination->name);
+    result->op = GGML_OP_KV_PACK;
+    result->src[0] = source;
+    result->src[1] = destination;
+    result->src[2] = pages;
+    ggml_set_op_params_i32(result, 0, page_tokens);
+    return result;
+}
+
 struct ggml_tensor * ggml_cast(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
@@ -4446,6 +4495,33 @@ struct ggml_tensor * ggml_set_rows(
     result->src[1] = c;
     result->src[2] = a; // note: order is weird due to legacy reasons (https://github.com/ggml-org/llama.cpp/pull/16063#discussion_r2385795931)
 
+    return result;
+}
+
+struct ggml_tensor * ggml_set_rows_from_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * dst,
+        struct ggml_tensor  * src,
+        struct ggml_tensor  * dst_indices,
+        struct ggml_tensor  * src_indices) {
+    GGML_ASSERT(ggml_is_matrix(dst) && ggml_is_matrix(src));
+    GGML_ASSERT(dst->type == src->type);
+    GGML_ASSERT(dst->ne[0] == src->ne[0]);
+    GGML_ASSERT(ggml_row_size(dst->type, dst->ne[0]) == ggml_row_size(src->type, src->ne[0]));
+    GGML_ASSERT(ggml_is_vector(dst_indices) && ggml_is_vector(src_indices));
+    GGML_ASSERT(dst_indices->ne[0] == src_indices->ne[0]);
+    GGML_ASSERT(dst_indices->type == GGML_TYPE_I32 || dst_indices->type == GGML_TYPE_I64);
+    GGML_ASSERT(src_indices->type == GGML_TYPE_I32 || src_indices->type == GGML_TYPE_I64);
+    GGML_ASSERT(dst_indices->type == src_indices->type);
+    GGML_ASSERT(ggml_is_contiguous_rows(dst) && ggml_is_contiguous_rows(src));
+    GGML_ASSERT(ggml_is_contiguous(dst_indices) && ggml_is_contiguous(src_indices));
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, dst);
+    result->op     = GGML_OP_SET_ROWS;
+    result->src[0] = src;
+    result->src[1] = dst_indices;
+    result->src[2] = dst;
+    result->src[3] = src_indices;
     return result;
 }
 
@@ -5815,7 +5891,10 @@ static struct ggml_tensor * ggml_fill_impl(
     struct ggml_tensor  * a,
     float                 c,
     bool                  inplace) {
-    GGML_ASSERT(a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16);
+    // Turbo4's all-zero encoded block has norm=0 and therefore decodes to
+    // zero. Nonzero quantized fill is not supported by this byte operation.
+    GGML_ASSERT(a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16 ||
+            (a->type == GGML_TYPE_TURBO4_0 && c == 0.0f));
     GGML_ASSERT(ggml_is_contiguous(a));
 
     struct ggml_tensor * result = inplace ? ggml_view_tensor(ctx, a) : ggml_dup_tensor(ctx, a);
@@ -5907,6 +5986,278 @@ struct ggml_tensor * ggml_top_k_ext(
 bool ggml_top_k_is_stable(const struct ggml_tensor * tensor) {
     GGML_ASSERT(tensor && tensor->op == GGML_OP_TOP_K);
     return ggml_get_op_params_i32(tensor, 0) != 0;
+}
+
+// ggml_kv_page_select
+
+struct ggml_tensor * ggml_kv_page_select(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * bounds,
+        struct ggml_tensor  * page_metadata,
+        struct ggml_tensor  * resident_membership,
+        struct ggml_tensor  * query_metadata,
+        int                   k_resident,
+        int                   k_cold,
+        int                   page_size,
+        int                   query_row,
+        int                   diagnostic_mode,
+        int                   scorer_mode) {
+    GGML_ASSERT(q != NULL && bounds != NULL && page_metadata != NULL &&
+                resident_membership != NULL && query_metadata != NULL);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && q->ne[0] > 0 && q->ne[1] > 0);
+    GGML_ASSERT(q->ne[3] == 1 && q->ne[2] > 0 && query_row >= -1 && query_row < q->ne[2]);
+    GGML_ASSERT(bounds->type == GGML_TYPE_F16 && bounds->ne[0] == q->ne[0] &&
+                bounds->ne[1] >= 3 && bounds->ne[2] > 0 && bounds->ne[3] > 0);
+    GGML_ASSERT(q->ne[1] % bounds->ne[2] == 0);
+    GGML_ASSERT(page_metadata->type == GGML_TYPE_I64 && page_metadata->ne[0] >= 4 &&
+                page_metadata->ne[1] == bounds->ne[3]);
+    GGML_ASSERT(resident_membership->type == GGML_TYPE_I32 &&
+                resident_membership->ne[0] == bounds->ne[3]);
+    GGML_ASSERT(query_metadata->type == GGML_TYPE_I64 && query_metadata->ne[0] == 4 &&
+                query_metadata->ne[1] == 1 && query_metadata->ne[2] == 1 && query_metadata->ne[3] == 1);
+    GGML_ASSERT(k_resident >= 0 && k_cold >= 0 && k_resident + k_cold > 0);
+    GGML_ASSERT(page_size > 0);
+    GGML_ASSERT(scorer_mode >= 0 && scorer_mode <= 2);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, k_resident + k_cold);
+    result->op = GGML_OP_KV_PAGE_SELECT;
+    result->src[0] = q;
+    result->src[1] = bounds;
+    result->src[2] = page_metadata;
+    result->src[3] = resident_membership;
+    result->src[4] = query_metadata;
+    ggml_set_op_params_i32(result, 0, k_resident);
+    ggml_set_op_params_i32(result, 1, k_cold);
+    ggml_set_op_params_i32(result, 2, page_size);
+    ggml_set_op_params_i32(result, 3, query_row);
+    ggml_set_op_params_i32(result, 4, diagnostic_mode != 0);
+    ggml_set_op_params_i32(result, 5, scorer_mode);
+    return result;
+}
+
+struct ggml_tensor * ggml_kv_page_rank(
+        struct ggml_context * ctx, struct ggml_tensor * q,
+        struct ggml_tensor * bounds, struct ggml_tensor * page_metadata,
+        struct ggml_tensor * resident_membership, struct ggml_tensor * query_metadata,
+        struct ggml_tensor * probes, struct ggml_tensor * probe_validity,
+        int k_resident, int k_cold, int page_size, int query_row,
+        uint32_t probe_mask, float attention_scale) {
+    GGML_ASSERT(q && bounds && page_metadata && resident_membership && query_metadata && probes && probe_validity);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && bounds->type == GGML_TYPE_F16);
+    GGML_ASSERT(probes->type == GGML_TYPE_F32 && probes->ne[0] == q->ne[0] && probes->ne[1] == q->ne[1]);
+    GGML_ASSERT(q->ne[3] == 1 && probes->ne[2] > 0 && probes->ne[2] <= 4 && probes->ne[3] == 1);
+    GGML_ASSERT(probe_validity->type == GGML_TYPE_I64 && probe_validity->ne[0] == 9);
+    GGML_ASSERT(bounds->ne[0] == q->ne[0] && bounds->ne[1] >= 3 && bounds->ne[2] > 0 && bounds->ne[3] > 0);
+    GGML_ASSERT(bounds->ne[3] <= INT32_MAX);
+    GGML_ASSERT(page_metadata->type == GGML_TYPE_I64 && page_metadata->ne[0] >= 7 && page_metadata->ne[1] == bounds->ne[3]);
+    GGML_ASSERT(resident_membership->type == GGML_TYPE_I32 && resident_membership->ne[0] == bounds->ne[3]);
+    GGML_ASSERT(query_metadata->type == GGML_TYPE_I64 && query_metadata->ne[0] == 4 &&
+                query_metadata->ne[1] == 1 && query_metadata->ne[2] == 1 && query_metadata->ne[3] == 1);
+    GGML_ASSERT(q->ne[1] % bounds->ne[2] == 0 && k_resident >= 0 && k_cold >= 0 &&
+                (int64_t) k_resident + k_cold > 0 && (int64_t) k_resident + k_cold <= INT32_MAX);
+    GGML_ASSERT(page_size > 0 && query_row >= -1 && query_row < q->ne[2] && isfinite(attention_scale));
+    GGML_ASSERT(probe_mask == 0 || (probe_mask >> probes->ne[2]) == 0);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, 2, k_resident + k_cold);
+    result->op = GGML_OP_KV_PAGE_RANK;
+    result->src[0] = q; result->src[1] = bounds; result->src[2] = page_metadata;
+    result->src[3] = resident_membership; result->src[4] = query_metadata;
+    result->src[5] = probes; result->src[6] = probe_validity;
+    ggml_set_op_params_i32(result, 0, k_resident);
+    ggml_set_op_params_i32(result, 1, k_cold);
+    ggml_set_op_params_i32(result, 2, page_size);
+    ggml_set_op_params_i32(result, 3, query_row);
+    ggml_set_op_params_i32(result, 4, (int32_t) probe_mask);
+    ggml_set_op_params_f32(result, 5, attention_scale);
+    return result;
+}
+
+struct ggml_tensor * ggml_kv_page_rerank(
+        struct ggml_context * ctx, struct ggml_tensor * probes,
+        struct ggml_tensor * resident_keys, struct ggml_tensor * staged_cold_keys,
+        struct ggml_tensor * descriptors,
+        struct ggml_tensor * identity, struct ggml_tensor * validity,
+        struct ggml_tensor * state, float attention_scale, float logit_softcap) {
+    GGML_ASSERT(ctx && probes && resident_keys && staged_cold_keys && descriptors && identity && validity && state);
+    GGML_ASSERT(probes->type == GGML_TYPE_F32 && probes->ne[0] > 0 && probes->ne[1] > 0 &&
+                probes->ne[2] > 0 && probes->ne[2] <= 4 && probes->ne[3] == 1);
+    GGML_ASSERT(resident_keys->type == GGML_TYPE_TURBO4_0 && resident_keys->ne[0] % probes->ne[0] == 0);
+    const int64_t kv_heads = resident_keys->ne[0] / probes->ne[0];
+    GGML_ASSERT(kv_heads > 0 && probes->ne[1] % kv_heads == 0);
+    GGML_ASSERT(probes->ne[0] <= 256 && probes->ne[0] % 32 == 0 &&
+                (probes->ne[1] / kv_heads) * probes->ne[2] <= 64);
+    GGML_ASSERT(resident_keys->ne[1] > 0 && resident_keys->ne[2] > 0);
+    GGML_ASSERT(staged_cold_keys->type == GGML_TYPE_TURBO4_0 &&
+                staged_cold_keys->ne[0] == resident_keys->ne[0] &&
+                staged_cold_keys->ne[1] > 0 && staged_cold_keys->ne[2] > 0);
+    const size_t packed_row_bytes = ggml_row_size(GGML_TYPE_TURBO4_0, resident_keys->ne[0]);
+    GGML_ASSERT(resident_keys->nb[1] >= packed_row_bytes && staged_cold_keys->nb[1] >= packed_row_bytes);
+    GGML_ASSERT(resident_keys->nb[2] >= resident_keys->nb[1] * resident_keys->ne[1] &&
+                staged_cold_keys->nb[2] >= staged_cold_keys->nb[1] * staged_cold_keys->ne[1]);
+    GGML_ASSERT(descriptors->nb[0] == sizeof(int64_t) && identity->nb[0] == sizeof(int64_t) &&
+                identity->nb[1] == 2 * sizeof(int64_t));
+    GGML_ASSERT(descriptors->type == GGML_TYPE_I64 && descriptors->ne[0] == 10 && descriptors->ne[1] > 0);
+    GGML_ASSERT(identity->type == GGML_TYPE_I64 && identity->ne[0] == 2 &&
+                identity->ne[1] == descriptors->ne[1] + 1);
+    GGML_ASSERT(validity->type == GGML_TYPE_I64 && validity->ne[0] == 9);
+    GGML_ASSERT(state->type == GGML_TYPE_F32 && state->ne[0] == 2 && state->ne[1] == descriptors->ne[1] &&
+                state->ne[2] == probes->ne[1] && state->ne[3] == probes->ne[2]);
+    GGML_ASSERT(isfinite(attention_scale) && isfinite(logit_softcap) && logit_softcap >= 0.0f);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,
+            descriptors->ne[1], probes->ne[1], probes->ne[2]);
+    result->op = GGML_OP_KV_PAGE_RERANK;
+    result->src[0] = probes; result->src[1] = resident_keys; result->src[2] = staged_cold_keys;
+    result->src[3] = descriptors; result->src[4] = identity; result->src[5] = validity; result->src[6] = state;
+    ggml_set_op_params_f32(result, 0, attention_scale);
+    ggml_set_op_params_f32(result, 1, logit_softcap);
+    return result;
+}
+
+struct ggml_tensor * ggml_kv_page_mass(
+        struct ggml_context * ctx, struct ggml_tensor * state,
+        struct ggml_tensor * descriptors, struct ggml_tensor * identity,
+        struct ggml_tensor * validity) {
+    GGML_ASSERT(ctx && state && descriptors && identity && validity);
+    GGML_ASSERT(state->type == GGML_TYPE_F32 && state->ne[0] == 2 && state->ne[1] > 0 &&
+                state->ne[2] > 0 && state->ne[3] > 0 && state->ne[3] <= 4);
+    GGML_ASSERT(descriptors->type == GGML_TYPE_I64 && descriptors->ne[0] == 10 &&
+                descriptors->ne[1] == state->ne[1]);
+    GGML_ASSERT(identity->type == GGML_TYPE_I64 && identity->ne[0] == 2 &&
+                identity->ne[1] == state->ne[1] + 1);
+    GGML_ASSERT(validity->type == GGML_TYPE_I64 && validity->ne[0] == 9);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, 2, state->ne[1]);
+    result->op = GGML_OP_KV_PAGE_MASS;
+    result->src[0] = state; result->src[1] = descriptors;
+    result->src[2] = identity; result->src[3] = validity;
+    return result;
+}
+
+struct ggml_tensor * ggml_kv_query_accumulate(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * positions,
+        struct ggml_tensor  * sum,
+        struct ggml_tensor  * count,
+        struct ggml_tensor  * control) {
+    GGML_ASSERT(q != NULL && positions != NULL && sum != NULL && count != NULL && control != NULL);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && q->ne[0] > 0 && q->ne[1] > 0 && q->ne[2] > 0 && q->ne[3] == 1);
+    GGML_ASSERT(positions->type == GGML_TYPE_I64 && positions->ne[0] == q->ne[2]);
+    GGML_ASSERT(sum->type == GGML_TYPE_F32 && sum->ne[0] == q->ne[0] && sum->ne[1] == q->ne[1]);
+    GGML_ASSERT((sum->ne[2] == 1 || sum->ne[2] == 4) && sum->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(sum));
+    GGML_ASSERT(count->type == GGML_TYPE_I64 && ggml_nelements(count) == 2);
+    GGML_ASSERT(control->type == GGML_TYPE_I64 && ggml_nelements(control) == 3);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, q->ne[0], q->ne[1], sum->ne[2]);
+    result->op = GGML_OP_KV_QUERY_ACCUMULATE;
+    result->src[0] = q;
+    result->src[1] = positions;
+    result->src[2] = sum;
+    result->src[3] = count;
+    result->src[4] = control;
+    return result;
+}
+
+static struct ggml_tensor * ggml_kv_query_probes_impl(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * positions,
+        struct ggml_tensor  * probes,
+        struct ggml_tensor  * validity,
+        int64_t               generation,
+        int64_t               query_start,
+        int64_t               query_end,
+        const int32_t         rows[4]) {
+    GGML_ASSERT(q != NULL && probes != NULL && validity != NULL);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && q->ne[0] > 0 && q->ne[1] > 0 && q->ne[2] > 0 && q->ne[3] == 1);
+    GGML_ASSERT(positions != NULL || rows != NULL);
+    GGML_ASSERT(positions == NULL || (positions->type == GGML_TYPE_I64 && positions->ne[0] == q->ne[2]));
+    GGML_ASSERT(probes->type == GGML_TYPE_F32 && probes->ne[0] == q->ne[0] &&
+            probes->ne[1] == q->ne[1] && probes->ne[2] == 4);
+    GGML_ASSERT(validity->type == GGML_TYPE_I64 && ggml_nelements(validity) == 9);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,
+            probes->ne[0], probes->ne[1], probes->ne[2]);
+    struct ggml_kv_query_probe_params params = {0};
+    params.generation = generation;
+    params.query_start = query_start;
+    params.query_end = query_end;
+    params.indexed = rows != NULL;
+    for (int slot = 0; slot < 4; ++slot) {
+        params.rows[slot] = rows != NULL ? rows[slot] : -1;
+        GGML_ASSERT(rows == NULL || (rows[slot] >= -1 && rows[slot] < q->ne[2]));
+    }
+    GGML_ASSERT(sizeof(params) <= sizeof(result->op_params));
+    memcpy(result->op_params, &params, sizeof(params));
+    result->op = GGML_OP_KV_QUERY_PROBES;
+    result->src[0] = q;
+    result->src[1] = positions;
+    result->src[2] = probes;
+    result->src[3] = validity;
+    return result;
+}
+
+struct ggml_tensor * ggml_kv_query_probes(
+        struct ggml_context * ctx, struct ggml_tensor * q, struct ggml_tensor * positions,
+        struct ggml_tensor * probes, struct ggml_tensor * validity,
+        int64_t generation, int64_t query_start, int64_t query_end) {
+    return ggml_kv_query_probes_impl(ctx, q, positions, probes, validity,
+            generation, query_start, query_end, NULL);
+}
+
+struct ggml_tensor * ggml_kv_query_probes_indexed(
+        struct ggml_context * ctx, struct ggml_tensor * q,
+        struct ggml_tensor * probes, struct ggml_tensor * validity,
+        int64_t generation, int64_t query_start, int64_t query_end,
+        const int32_t rows[4]) {
+    return ggml_kv_query_probes_impl(ctx, q, NULL, probes, validity,
+            generation, query_start, query_end, rows);
+}
+
+// Spread capture preserves the same four-probe owner/storage and op size.
+// Its position policy is immutable, so graph replay has no sideband upload.
+struct ggml_tensor * ggml_kv_query_probes_spread(
+        struct ggml_context * ctx, struct ggml_tensor * q,
+        struct ggml_tensor * probes, struct ggml_tensor * validity,
+        int64_t generation, int64_t query_start, int64_t query_end,
+        const int32_t rows[4]) {
+    GGML_ASSERT(query_start >= 0 && query_end > query_start);
+    struct ggml_tensor * result = ggml_kv_query_probes_impl(ctx, q, NULL,
+            probes, validity, generation, query_start, query_end, rows);
+    struct ggml_kv_query_probe_params params;
+    memcpy(&params, result->op_params, sizeof(params));
+    params.indexed = GGML_KV_QUERY_PROBES_SPREAD;
+    memcpy(result->op_params, &params, sizeof(params));
+    return result;
+}
+
+// ggml_kv_page_summary
+
+struct ggml_tensor * ggml_kv_page_summary(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * page_metadata,
+        struct ggml_tensor  * catalogue,
+        int                   page_size) {
+    GGML_ASSERT(k != NULL && page_metadata != NULL && catalogue != NULL);
+    GGML_ASSERT(k->type == GGML_TYPE_TURBO4_0 && k->ne[0] > 0 &&
+                k->ne[0] % QK_TURBO4 == 0 && k->ne[1] > 0 && k->ne[2] > 0);
+    GGML_ASSERT(page_metadata->type == GGML_TYPE_I64 && page_metadata->ne[0] >= 8 &&
+                page_metadata->ne[1] > 0);
+    GGML_ASSERT(catalogue->type == GGML_TYPE_F16 && catalogue->ne[0] > 0 &&
+                catalogue->ne[1] >= 3 && catalogue->ne[2] > 0 &&
+                catalogue->ne[3] == page_metadata->ne[1]);
+    GGML_ASSERT(k->ne[0] / catalogue->ne[2] == catalogue->ne[0]);
+    GGML_ASSERT(page_size > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F16,
+            catalogue->ne[0], catalogue->ne[1], catalogue->ne[2], catalogue->ne[3]);
+    result->op = GGML_OP_KV_PAGE_SUMMARY;
+    result->src[0] = k;
+    result->src[1] = page_metadata;
+    result->src[2] = catalogue;
+    ggml_set_op_params_i32(result, 0, page_size);
+    return result;
 }
 
 // ggml_arange
@@ -6036,6 +6387,100 @@ void ggml_flash_attn_ext_add_sinks(
     GGML_ASSERT(sinks->type == GGML_TYPE_F32);
 
     a->src[4] = sinks;
+}
+
+struct ggml_tensor * ggml_flash_attn_ext_paged_turbo4(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * storage,
+        struct ggml_tensor  * pages,
+        struct ggml_tensor  * native_positions,
+        struct ggml_tensor  * native_mask,
+        struct ggml_tensor  * query_positions,
+        const struct ggml_flash_attn_ext_paged_turbo4_params * params,
+        const void * pages_host) {
+    GGML_ASSERT(ctx && q && k && v && storage && pages && native_positions &&
+            native_mask && query_positions && params && pages_host);
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(k->type == GGML_TYPE_I8 && v->type == GGML_TYPE_I8);
+    GGML_ASSERT(storage->type == GGML_TYPE_I8);
+    GGML_ASSERT(pages->type == GGML_TYPE_I8);
+    GGML_ASSERT(native_positions->type == GGML_TYPE_I64);
+    GGML_ASSERT(native_mask->type == GGML_TYPE_I8);
+    GGML_ASSERT(query_positions->type == GGML_TYPE_I64);
+    GGML_ASSERT(params->head_dim_k > 0 && params->head_dim_v > 0 && params->n_head_kv > 0);
+    GGML_ASSERT(params->page_mass == NULL || params->page_mass->type == GGML_TYPE_F32);
+    GGML_ASSERT(params->partial_state == NULL || params->partial_state->type == GGML_TYPE_F32);
+
+    // The direct backend consumes these fields from the source tensor views;
+    // only the fixed geometry and scale need to be carried in op_params.
+    int32_t op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)] = { 0 };
+    op_params[0] = GGML_FLASH_ATTN_EXT_PAGED_TURBO4_MARKER;
+    op_params[1] = (int32_t) params->head_dim_k;
+    op_params[2] = (int32_t) params->head_dim_v;
+    memcpy((float *) op_params + 3, &params->scale, sizeof(float));
+    op_params[4] = params->causal ? 1 : 0;
+    op_params[5] = (int32_t) params->n_head_kv;
+    op_params[6] = params->partial_state_accumulate ? 1 : 0;
+    op_params[7] = params->partial_state_output ? 1 : 0;
+    op_params[8] = params->split_kv_scratch != NULL ? 1 : 0;
+    op_params[9] = (int32_t) params->split_kv_partition_capacity;
+    op_params[10] = (int32_t) params->split_kv_page_count;
+    op_params[11] = (int32_t) params->page_capacity;
+    op_params[12] = (int32_t) params->row_capacity;
+    op_params[13] = params->explicit_native_metadata ? 1 : 0;
+    op_params[14] = (int32_t) params->physical_page_count;
+
+    int64_t ne[4] = {
+        params->partial_state_output ? 2 + params->head_dim_v : params->head_dim_v,
+        q->ne[1], q->ne[2], q->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    ggml_set_op_params(result, op_params, sizeof(op_params));
+    result->op = GGML_OP_FLASH_ATTN_EXT;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = pages;
+    result->src[4] = native_positions;
+    result->src[5] = native_mask;
+    result->src[6] = query_positions;
+    result->src[7] = storage;
+    result->src[8] = params->page_mass;
+    // src[9] is the previous wave state for exact attention, or the bounded
+    // split-KV scratch for ordinary direct attention.  These modes are
+    // mutually exclusive and op_params[8] records which layout is present.
+    GGML_ASSERT(params->partial_state == NULL || params->split_kv_scratch == NULL);
+    result->src[9] = params->partial_state != NULL
+        ? params->partial_state : params->split_kv_scratch;
+
+    // This is immutable graph metadata, not a backend allocation.  The graph
+    // input object owns the pointed-to vectors and optional upload payload for
+    // the lifetime of the node.  Keep it in the GGML context so the node does
+    // not carry an unowned pointer through op_params.
+    struct ggml_object * extra_object = ggml_new_object(
+            ctx, GGML_OBJECT_TYPE_WORK_BUFFER, sizeof(struct ggml_flash_attn_ext_paged_turbo4_extra));
+    GGML_ASSERT(extra_object != NULL);
+    struct ggml_flash_attn_ext_paged_turbo4_extra * extra =
+        (struct ggml_flash_attn_ext_paged_turbo4_extra *)
+        ((char *) ctx->mem_buffer + extra_object->offs);
+    extra->magic = GGML_FLASH_ATTN_EXT_PAGED_TURBO4_EXTRA_MAGIC;
+    extra->pages_host = pages_host;
+    extra->host_upload = params->host_upload;
+    extra->host_upload_bytes = params->host_upload_bytes;
+    extra->active_page_count_host = params->active_page_count_host;
+    extra->active_row_count_host = params->active_row_count_host;
+    extra->page_capacity = params->page_capacity;
+    extra->row_capacity = params->row_capacity;
+    extra->explicit_native_metadata = params->explicit_native_metadata;
+    result->extra = extra;
+    return result;
+}
+
+bool ggml_flash_attn_ext_is_paged_turbo4(const struct ggml_tensor * a) {
+    return a != NULL && a->op == GGML_OP_FLASH_ATTN_EXT &&
+        ggml_get_op_params_i32(a, 0) == GGML_FLASH_ATTN_EXT_PAGED_TURBO4_MARKER;
 }
 
 // ggml_flash_attn_back
@@ -6969,14 +7414,15 @@ struct ggml_tensor * ggml_turbo_wht(
     GGML_ASSERT(ggml_is_contiguous(a));
     GGML_ASSERT(a->type == GGML_TYPE_F32);
     GGML_ASSERT(a->ne[0] % 128 == 0);  // ne[0] must be divisible by rotation group size
-    GGML_ASSERT(direction == 0 || direction == 1);
+    GGML_ASSERT(direction == 0 || direction == 1 || direction == 2);
 
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, a->ne);
 
     result->op = GGML_OP_TURBO_WHT;
     result->src[0] = a;
 
-    // Store direction in op_params: 0 = forward, 1 = inverse
+    // Store direction in op_params: 0 = forward, 1 = inverse, 2 = router
+    // transpose (forward with the active InnerQ inverse scale on CUDA).
     memcpy(result->op_params, &direction, sizeof(int));
 
     return result;
@@ -8082,6 +8528,11 @@ void ggml_build_backward_expand(
             case GGML_OP_ROPE:          // positions not differentiable
                 ignore_src[1] = true;
                 break;
+            case GGML_OP_KV_PACK:       // encoded page packing has no backward operation
+                ignore_src[0] = true;
+                ignore_src[1] = true;
+                ignore_src[2] = true;
+                break;
 
             default:
                 break;
@@ -8099,7 +8550,7 @@ void ggml_build_backward_expand(
         }
 
         // inplace operations are currently not supported
-        GGML_ASSERT(!node->view_src || node->op == GGML_OP_CPY || node->op == GGML_OP_SET_ROWS || node->op == GGML_OP_VIEW ||
+        GGML_ASSERT(!node->view_src || node->op == GGML_OP_CPY || node->op == GGML_OP_KV_PACK || node->op == GGML_OP_SET_ROWS || node->op == GGML_OP_VIEW ||
             node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE);
 
         const size_t ihash = ggml_hash_find(&cgraph->visited_hash_set, node);

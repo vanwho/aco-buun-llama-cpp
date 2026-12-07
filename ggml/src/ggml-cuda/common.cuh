@@ -1446,6 +1446,18 @@ struct ggml_cuda_graph {
     // owning backend context's fattn scratch-allocation epoch at last capture
     unsigned long long fattn_scratch_epoch_at_capture = 0;
 
+    // Optional real CUDA graph diagnostics, separate from backend-neutral
+    // admission counters.
+    uint64_t actual_capture_count = 0;
+    uint64_t actual_instantiate_count = 0;
+    uint64_t actual_update_count = 0;
+    uint64_t actual_update_failure_count = 0;
+    uint64_t actual_launch_count = 0;
+    uint64_t actual_capture_cpu_us = 0;
+    uint64_t actual_instantiate_cpu_us = 0;
+    uint64_t actual_update_cpu_us = 0;
+    uint64_t actual_launch_cpu_us = 0;
+    uint64_t actual_capture_start_us = 0;
     // the last evaluation waited on a deferred input (see ggml_backend_cuda_context::deferred_input)
     bool deferred_input_wait = false;
 
@@ -1626,6 +1638,9 @@ struct ggml_cuda_fattn_scratch {
 
     ggml_cuda_fattn_scratch_side k;
     ggml_cuda_fattn_scratch_side v;
+    // Pools replaced during graph capture remain mapped until capture has ended and the
+    // prior stream users can be synchronized safely.
+    std::vector<ggml_vbr_vmm_pool *> retired_vmm;
 
     // Address changes are invisible to graph node src[] metadata. CUDA graphs snapshot this
     // context-local epoch and recapture before replaying a stale internal scratch address.

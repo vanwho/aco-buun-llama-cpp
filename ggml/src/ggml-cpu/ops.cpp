@@ -2,15 +2,18 @@
 
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
+#include "ggml-quants.h"
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
+#include "ggml-kv-query-probes.h"
 #include "unary-ops.h"
 #include "vec.h"
 
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 // ggml_compute_forward_dup
@@ -2373,6 +2376,18 @@ void ggml_compute_forward_fill(const ggml_compute_params * params, ggml_tensor *
         case GGML_TYPE_F16:
             {
                 ggml_compute_forward_fill_f16(params, dst);
+            } break;
+        case GGML_TYPE_TURBO4_0:
+            {
+                GGML_ASSERT(ggml_is_contiguous(dst));
+                GGML_ASSERT(ggml_get_op_params_f32(dst, 0) == 0.0f);
+                const size_t size = ggml_nbytes(dst);
+                const size_t chunk = (size + params->nth - 1) / params->nth;
+                const size_t begin = std::min(size, size_t(params->ith) * chunk);
+                const size_t end = std::min(size, begin + chunk);
+                if (end > begin) {
+                    std::memset(static_cast<char *>(dst->data) + begin, 0, end - begin);
+                }
             } break;
         default:
             {
@@ -5242,6 +5257,46 @@ void ggml_compute_forward_cpy(
     ggml_compute_forward_dup(params, dst);
 }
 
+// ggml_compute_forward_kv_pack
+void ggml_compute_forward_kv_pack(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+
+    const ggml_tensor * src = dst->src[0];
+    const ggml_tensor * output = dst->src[1];
+    const ggml_tensor * pages = dst->src[2];
+    const int32_t page_tokens = ggml_get_op_params_i32(dst, 0);
+    GGML_ASSERT(page_tokens > 0);
+    GGML_ASSERT(src->type == output->type && src->ne[3] == 1 && output->ne[3] == 1);
+
+    // One time row spans all KV heads: dims 0 and 1 are contiguous.
+    const size_t row_bytes = src->nb[2];
+    const size_t page_bytes = row_bytes * (size_t) page_tokens;
+    const int32_t * descriptors = (const int32_t *) pages->data;
+    const char * source = (const char *) src->data;
+    char * destination = (char *) output->data;
+    const int64_t n_pages = pages->ne[1];
+
+    for (int64_t page = 0; page < n_pages; ++page) {
+        char * bucket = destination + (size_t) page * page_bytes;
+        memset(bucket, 0, page_bytes);
+
+        const int32_t source_row = descriptors[2 * page + 0];
+        const int32_t valid_rows = descriptors[2 * page + 1];
+        if (source_row < 0 || valid_rows < 0 || valid_rows > page_tokens ||
+                source_row > src->ne[2] - valid_rows) {
+            continue;
+        }
+        if (valid_rows != 0) {
+            memcpy(bucket, source + (size_t) source_row * row_bytes,
+                    (size_t) valid_rows * row_bytes);
+        }
+    }
+}
+
 // ggml_compute_forward_cont
 
 void ggml_compute_forward_cont(
@@ -5582,6 +5637,33 @@ static void ggml_compute_forward_set_rows_impl(
 void ggml_compute_forward_set_rows(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+
+    if (dst->src[3] != nullptr) {
+        const ggml_tensor * src = dst->src[0];
+        const ggml_tensor * dst_indices = dst->src[1];
+        const ggml_tensor * src_indices = dst->src[3];
+        GGML_ASSERT(src->type == dst->type && ggml_is_matrix(src) && ggml_is_matrix(dst));
+        GGML_ASSERT(src->nb[1] == dst->nb[1]);
+        GGML_ASSERT(dst_indices->ne[0] == src_indices->ne[0]);
+        const int64_t count = dst_indices->ne[0];
+        const int64_t per_thread = (count + params->nth - 1) / params->nth;
+        const int64_t begin = per_thread * params->ith;
+        const int64_t end = std::min(begin + per_thread, count);
+        const size_t row_bytes = ggml_row_size(src->type, src->ne[0]);
+        for (int64_t i = begin; i < end; ++i) {
+            const int64_t src_row = src_indices->type == GGML_TYPE_I64
+                ? ((const int64_t *) src_indices->data)[i]
+                : ((const int32_t *) src_indices->data)[i];
+            const int64_t dst_row = dst_indices->type == GGML_TYPE_I64
+                ? ((const int64_t *) dst_indices->data)[i]
+                : ((const int32_t *) dst_indices->data)[i];
+            if (src_row < 0 || dst_row < 0) continue;
+            GGML_ASSERT(src_row < src->ne[1] && dst_row < dst->ne[1]);
+            memcpy((char *) dst->data + dst_row * dst->nb[1],
+                   (const char *) src->data + src_row * src->nb[1], row_bytes);
+        }
+        return;
+    }
 
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -8916,6 +8998,678 @@ void ggml_compute_forward_top_k(
     }
 }
 
+// ggml_compute_forward_kv_page_select
+
+static float ggml_kv_page_select_score(
+        const ggml_tensor * q,
+        const ggml_tensor * bounds,
+        int64_t query_row,
+        int64_t page,
+        int scorer_mode) {
+    float best = -INFINITY;
+    const int64_t group = q->ne[1] / bounds->ne[2];
+    for (int64_t kv_head = 0; kv_head < bounds->ne[2]; ++kv_head) {
+        for (int64_t q_head = kv_head * group; q_head < (kv_head + 1) * group; ++q_head) {
+          const int64_t probes = scorer_mode == 2 && query_row < 0 ? q->ne[2] : 1;
+          for (int64_t probe = 0; probe < probes; ++probe) {
+            float score = 0.0f;
+            bool valid = true;
+            for (int64_t d = 0; d < q->ne[0]; ++d) {
+                float qi = 0.0f;
+                const int64_t row_begin = scorer_mode == 2 && query_row < 0 ? probe : query_row < 0 ? 0 : query_row;
+                const int64_t row_end = scorer_mode == 2 && query_row < 0 ? probe + 1 : query_row < 0 ? q->ne[2] : query_row + 1;
+                for (int64_t row = row_begin; row < row_end; ++row) {
+                    const char * q_data = (const char *) q->data + q_head * q->nb[1] + row * q->nb[2];
+                    qi += *(const float *)(q_data + d * q->nb[0]);
+                }
+                if (query_row < 0) qi /= float(row_end - row_begin);
+                const char * b = (const char *) bounds->data + d * bounds->nb[0] +
+                    kv_head * bounds->nb[2] + page * bounds->nb[3];
+                if (scorer_mode == 1 || scorer_mode == 2) {
+                    const float mean = GGML_FP16_TO_FP32(*(const ggml_fp16_t *)(b + 2 * bounds->nb[1]));
+                    if (!std::isfinite(qi) || !std::isfinite(mean)) {
+                        valid = false;
+                        break;
+                    }
+                    score += qi * mean;
+                    continue;
+                }
+                const float lo = GGML_FP16_TO_FP32(*(const ggml_fp16_t *)(b));
+                const float hi = GGML_FP16_TO_FP32(*(const ggml_fp16_t *)(b + bounds->nb[1]));
+                if (!std::isfinite(qi) || !std::isfinite(lo) ||
+                        !std::isfinite(hi) || lo > hi) {
+                    valid = false;
+                    break;
+                }
+                score += qi >= 0.0f ? qi * hi : qi * lo;
+            }
+            if (valid && std::isfinite(score)) best = std::max(best, score);
+          }
+        }
+    }
+    return std::isfinite(best) ? best : -INFINITY;
+}
+
+static bool ggml_kv_page_select_eligible(
+        const ggml_tensor * metadata,
+        const ggml_tensor * membership,
+        const ggml_tensor * query,
+        int64_t page,
+        int expected_membership,
+        int64_t page_size) {
+    const auto value = [&](int index) {
+        return *(const int64_t *)((const char *) metadata->data + index * metadata->nb[0] +
+                                  page * metadata->nb[1]);
+    };
+    const int64_t position_begin = value(0);
+    const int64_t valid_length = value(1);
+    const int64_t sequence_generation = value(2);
+    const int64_t page_generation = value(3);
+    const int64_t summary_ready = metadata->ne[0] >= 7 ? value(6) : 1;
+    const int64_t query_position = *(const int64_t *)((const char *) query->data + 0 * query->nb[0]);
+    const int64_t query_sequence_generation = *(const int64_t *)((const char *) query->data + 1 * query->nb[0]);
+    const int64_t snapshot_generation = *(const int64_t *)((const char *) query->data + 2 * query->nb[0]);
+    const int64_t refresh_enabled = *(const int64_t *)((const char *) query->data + 3 * query->nb[0]);
+    const int membership_value = *(const int *)((const char *) membership->data + page * membership->nb[0]);
+    if (!refresh_enabled || membership_value != expected_membership || summary_ready == 0 || valid_length <= 0 ||
+            valid_length > page_size ||
+            sequence_generation != query_sequence_generation || page_generation <= 0 ||
+            page_generation > snapshot_generation || position_begin < 0 ||
+            position_begin >= query_position || valid_length > query_position - position_begin) {
+        return false;
+    }
+    return true;
+}
+
+static void ggml_compute_forward_kv_page_select_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(params->ith == 0 && params->nth == 1);
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * bounds = dst->src[1];
+    const ggml_tensor * metadata = dst->src[2];
+    const ggml_tensor * membership = dst->src[3];
+    const ggml_tensor * query = dst->src[4];
+    const int k_resident = ggml_get_op_params_i32(dst, 0);
+    const int k_cold = ggml_get_op_params_i32(dst, 1);
+    const int page_size = ggml_get_op_params_i32(dst, 2);
+    const int query_row = ggml_get_op_params_i32(dst, 3);
+    const int scorer_mode = ggml_get_op_params_i32(dst, 5);
+    const int64_t n_pages = bounds->ne[3];
+    int32_t * output = (int32_t *) dst->data;
+    std::fill(output, output + k_resident + k_cold, -1);
+
+    for (int region = 0; region < 2; ++region) {
+        const int begin = region == 0 ? 0 : k_resident;
+        const int count = region == 0 ? k_resident : k_cold;
+        const int expected_membership = region == 0 ? 1 : 0;
+        for (int rank = 0; rank < count; ++rank) {
+            float best_score = -INFINITY;
+            int32_t best_page = -1;
+            for (int64_t page = 0; page < n_pages; ++page) {
+                if (!ggml_kv_page_select_eligible(metadata, membership, query, page,
+                        expected_membership, page_size)) {
+                    continue;
+                }
+                bool already_selected = false;
+                for (int prior = 0; prior < rank; ++prior) {
+                    if (output[begin + prior] == page) {
+                        already_selected = true;
+                        break;
+                    }
+                }
+                if (already_selected) continue;
+                const float score = ggml_kv_page_select_score(q, bounds, query_row, page, scorer_mode);
+                if (!std::isfinite(score)) continue;
+                if (best_page < 0 || score > best_score || (score == best_score && page < best_page)) {
+                    best_score = score;
+                    best_page = (int32_t) page;
+                }
+            }
+            output[begin + rank] = best_page;
+        }
+    }
+}
+
+void ggml_compute_forward_kv_page_select(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
+    ggml_compute_forward_kv_page_select_f32(params, dst);
+}
+
+void ggml_compute_forward_kv_page_rank(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_ASSERT(params->ith == 0 && params->nth == 1);
+    const ggml_tensor * q = dst->src[0], * bounds = dst->src[1], * metadata = dst->src[2];
+    const ggml_tensor * membership = dst->src[3], * query = dst->src[4];
+    const ggml_tensor * probes = dst->src[5], * probe_validity = dst->src[6];
+    const int k_resident = ggml_get_op_params_i32(dst, 0), k_cold = ggml_get_op_params_i32(dst, 1);
+    const int page_size = ggml_get_op_params_i32(dst, 2);
+    const uint32_t probe_mask = uint32_t(ggml_get_op_params_i32(dst, 4));
+    const float scale = ggml_get_op_params_f32(dst, 5);
+    const int64_t n_pages = bounds->ne[3], heads = probes->ne[1], n_probes = probes->ne[2];
+    const int64_t * valid = (const int64_t *) probe_validity->data;
+    const int64_t contexts = 2 * heads * n_probes;
+    const size_t matrix_size = size_t(contexts) * size_t(n_pages);
+    std::vector<double> logits(matrix_size, NAN), probs(matrix_size, 0.0);
+    std::vector<uint8_t> eligible(size_t(2 * n_pages), 0);
+    const auto tensor_f32 = [](const ggml_tensor * t, int64_t d, int64_t h, int64_t p) {
+        const char * ptr = (const char *) t->data + d*t->nb[0] + h*t->nb[1] + p*t->nb[2];
+        return *(const float *) ptr;
+    };
+    const auto tensor_f16 = [](const ggml_tensor * t, int64_t d, int64_t c, int64_t h, int64_t p) {
+        const char * ptr = (const char *) t->data + d*t->nb[0] + c*t->nb[1] + h*t->nb[2] + p*t->nb[3];
+        return GGML_FP16_TO_FP32(*(const ggml_fp16_t *) ptr);
+    };
+    for (int region = 0; region < 2; ++region) {
+        for (int64_t page = 0; page < n_pages; ++page) {
+            eligible[size_t(region*n_pages + page)] = ggml_kv_page_select_eligible(
+                metadata, membership, query, page, region == 0 ? 1 : 0, page_size);
+        }
+    }
+    for (int source = 0; source < 2; ++source) {
+        for (int64_t head = 0; head < heads; ++head) {
+            for (int64_t probe = 0; probe < n_probes; ++probe) {
+                if (!(probe_mask & (1u << probe)) || !valid[5 + probe]) continue;
+                const int64_t context = (source*heads + head)*n_probes + probe;
+                const int64_t kv_head = head / (q->ne[1] / bounds->ne[2]);
+                for (int region = 0; region < 2; ++region) {
+                    for (int64_t page = 0; page < n_pages; ++page) {
+                        if (!eligible[size_t(region*n_pages + page)]) continue;
+                        double score = 0.0;
+                        bool good = true;
+                        for (int64_t d = 0; d < bounds->ne[0]; ++d) {
+                            const double qi = double(tensor_f32(probes, d, head, probe)) * scale;
+                            if (!std::isfinite(qi)) { good = false; break; }
+                            if (qi == 0.0) continue; // Avoid 0 * +/-infinity.
+                            if (source == 0) {
+                                const double lo = tensor_f16(bounds, d, 0, kv_head, page);
+                                const double hi = tensor_f16(bounds, d, 1, kv_head, page);
+                                if (std::isnan(lo) || std::isnan(hi) || lo > hi) { good = false; break; }
+                                score += qi > 0 ? qi * hi : qi * lo;
+                            } else {
+                                const double mean = tensor_f16(bounds, d, 2, kv_head, page);
+                                if (std::isnan(mean)) { good = false; break; }
+                                score += qi * mean;
+                            }
+                        }
+                        if (good && !std::isnan(score)) logits[size_t(context*n_pages + page)] = score;
+                    }
+                }
+                for (int region = 0; region < 2; ++region) {
+                    double maximum = -INFINITY;
+                    int positive_infinities = 0, count = 0;
+                    for (int64_t page = 0; page < n_pages; ++page) {
+                        if (!eligible[size_t(region*n_pages + page)]) continue;
+                        const double value = logits[size_t(context*n_pages + page)];
+                        if (std::isnan(value)) continue;
+                        ++count; if (value == INFINITY) ++positive_infinities;
+                        maximum = std::max(maximum, value);
+                    }
+                    if (count == 0) continue;
+                    double denominator = 0.0;
+                    if (positive_infinities == 0 && maximum != -INFINITY) {
+                        for (int64_t page = 0; page < n_pages; ++page) {
+                            if (!eligible[size_t(region*n_pages + page)]) continue;
+                            const double value = logits[size_t(context*n_pages + page)];
+                            if (std::isfinite(value)) denominator += std::exp(value - maximum);
+                        }
+                    }
+                    for (int64_t page = 0; page < n_pages; ++page) {
+                        if (!eligible[size_t(region*n_pages + page)]) continue;
+                        const size_t index = size_t(context*n_pages + page);
+                        const double value = logits[index];
+                        if (std::isnan(value)) continue;
+                        if (positive_infinities != 0) probs[index] = value == INFINITY ? 1.0 / positive_infinities : 0.0;
+                        else if (maximum == -INFINITY) probs[index] = 1.0 / count;
+                        else if (std::isfinite(value) && denominator > 0.0) probs[index] = std::exp(value - maximum) / denominator;
+                    }
+                }
+            }
+        }
+    }
+    struct page_score { int32_t id; float peak; float mean; };
+    const auto usable_channels_for = [&](int region, int source) {
+        int usable = 0;
+        for (int64_t head = 0; head < heads; ++head) for (int64_t probe = 0; probe < n_probes; ++probe) {
+            if (!(probe_mask & (1u << probe)) || !valid[5 + probe]) continue;
+            const int64_t context = (source*heads + head)*n_probes + probe;
+            bool seen = false;
+            for (int64_t page = 0; page < n_pages; ++page) {
+                const size_t index = size_t(context*n_pages + page);
+                seen = seen || (eligible[size_t(region*n_pages + page)] && !std::isnan(logits[index]));
+            }
+            usable += seen;
+        }
+        return usable;
+    };
+    const auto scores_for = [&](int region, int source) {
+        std::vector<page_score> out;
+        const int usable_channels = usable_channels_for(region, source);
+        for (int64_t page = 0; page < n_pages; ++page) {
+            if (!eligible[size_t(region*n_pages + page)]) continue;
+            double peak = 0.0, sum = 0.0; int seen = 0;
+            for (int64_t head = 0; head < heads; ++head) for (int64_t probe = 0; probe < n_probes; ++probe) {
+                const int64_t context = (source*heads + head)*n_probes + probe;
+                const size_t index = size_t(context*n_pages + page);
+                if (!std::isnan(logits[index])) { peak = std::max(peak, probs[index]); sum += probs[index]; ++seen; }
+            }
+            if (seen && usable_channels > 0) out.push_back({int32_t(page), float(peak), float(sum/usable_channels)});
+        }
+        std::stable_sort(out.begin(), out.end(), [](const auto & a, const auto & b) {
+            if (a.peak != b.peak) return a.peak > b.peak;
+            if (a.mean != b.mean) return a.mean > b.mean;
+            return a.id < b.id;
+        });
+        return out;
+    };
+    std::vector<page_score> chosen;
+    for (int region = 0; region < 2; ++region) {
+        const int width = region == 0 ? k_resident : k_cold;
+        if (width == 0) continue;
+        auto a = scores_for(region, 0), b = scores_for(region, 1);
+        const int64_t cold_available = region == 1
+            ? std::count(eligible.begin() + region*n_pages,
+                         eligible.begin() + (region+1)*n_pages, uint8_t(1)) : 0;
+        const int limit = region == 1 ? int(std::min<int64_t>(width, cold_available)) : width;
+        std::vector<page_score> merged;
+        const auto better = [](const auto & x, const auto & y) {
+            if (x.peak != y.peak) return x.peak > y.peak;
+            if (x.mean != y.mean) return x.mean > y.mean;
+            return x.id < y.id;
+        };
+        const auto add_unique = [&](const page_score & score) {
+            if (std::none_of(merged.begin(), merged.end(), [&](const auto & x) { return x.id == score.id; })) {
+                merged.push_back(score);
+            }
+        };
+        // Reserve one representative for every usable head/probe and score
+        // source before filling the remaining bounded pool from global lists.
+        if (region == 1) {
+            for (int source = 0; source < 2; ++source) {
+                const auto & list = source == 0 ? a : b;
+                for (int64_t head = 0; head < heads; ++head) for (int64_t probe = 0; probe < n_probes; ++probe) {
+                    if (!(probe_mask & (1u << probe)) || !valid[5 + probe]) continue;
+                    const int64_t context = (source*heads + head)*n_probes + probe;
+                    int32_t best_page = -1;
+                    double best_probability = -1.0;
+                    for (int64_t page = 0; page < n_pages; ++page) {
+                        const size_t index = size_t(context*n_pages + page);
+                        const double probability = probs[index];
+                        if (!eligible[size_t(region*n_pages + page)] || std::isnan(logits[index])) continue;
+                        if (best_page < 0 || probability > best_probability ||
+                                (probability == best_probability && page < best_page)) {
+                            best_page = int32_t(page);
+                            best_probability = probability;
+                        }
+                    }
+                    if (best_page >= 0) {
+                        const auto found = std::find_if(list.begin(), list.end(), [&](const auto & x) { return x.id == best_page; });
+                        if (found != list.end()) add_unique(*found);
+                    }
+                }
+            }
+        }
+        std::stable_sort(merged.begin(), merged.end(), better);
+        if (int(merged.size()) > limit) merged.resize(size_t(limit));
+        const int seed = (limit + 1) / 2;
+        for (int i = 0; i < seed && i < int(a.size()) && int(merged.size()) < limit; ++i) add_unique(a[size_t(i)]);
+        for (int i = 0; i < seed && i < int(b.size()) && int(merged.size()) < limit; ++i) add_unique(b[size_t(i)]);
+        size_t ai = size_t(std::min<int>(seed, int(a.size()))), bi = size_t(std::min<int>(seed, int(b.size())));
+        bool take_a = true;
+        while (int(merged.size()) < limit && (ai < a.size() || bi < b.size())) {
+            auto & list = take_a ? a : b; auto & cursor = take_a ? ai : bi;
+            if (cursor < list.size()) add_unique(list[cursor]);
+            ++cursor; take_a = !take_a;
+        }
+        std::stable_sort(merged.begin(), merged.end(), better);
+        if (int(merged.size()) > width) merged.resize(size_t(width));
+        chosen.insert(chosen.end(), merged.begin(), merged.end());
+    }
+    auto * output = (ggml_kv_page_rank_record *) dst->data;
+    const int output_count = k_resident + k_cold;
+    for (int i = 0; i < output_count; ++i) output[i] = {-1, 0, 0.0f, 0.0f};
+    for (size_t i = 0; i < chosen.size() && i < size_t(output_count); ++i)
+        output[i] = {chosen[i].id, 1u, chosen[i].peak, chosen[i].mean};
+}
+
+void ggml_compute_forward_kv_page_rerank(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_ASSERT(params->ith == 0 && params->nth == 1);
+    const ggml_tensor * probes = dst->src[0], * resident_keys = dst->src[1], * staged_keys = dst->src[2];
+    const ggml_tensor * descriptors = dst->src[3], * identity = dst->src[4];
+    const ggml_tensor * validity = dst->src[5], * state = dst->src[6];
+    const int64_t * ids = (const int64_t *) identity->data;
+    const int64_t * valid = (const int64_t *) validity->data;
+    const int64_t n_pages = descriptors->ne[1], heads = probes->ne[1], n_probes = probes->ne[2];
+    const int64_t dim = probes->ne[0], kv_heads = resident_keys->ne[0] / dim;
+    const float scale = ggml_get_op_params_f32(dst, 0);
+    const float softcap = ggml_get_op_params_f32(dst, 1);
+    std::vector<float> decoded(size_t(dim * kv_heads));
+    for (int64_t page = 0; page < n_pages; ++page) {
+        const int64_t * desc = (const int64_t *) ((const char *) descriptors->data + page * descriptors->nb[1]);
+        const int64_t * expected = ids + 2 * (page + 1);
+        const int64_t logical = desc[0], slot = desc[1], rows = desc[2], stream = desc[3];
+        const int64_t page_size = desc[4], first_position = desc[8], key_set = desc[9];
+        const ggml_tensor * keys = key_set == 0 ? resident_keys : staged_keys;
+        const bool eligible = desc[7] != 0 && logical >= 0 && slot >= 0 && rows > 0 &&
+            (key_set == 0 || key_set == 1) && page_size > 0 && rows <= page_size && stream >= 0 && stream < keys->ne[2] &&
+            slot <= (keys->ne[1] - rows) / page_size && desc[5] == expected[0] && desc[6] == expected[1] && valid[0] == ids[0];
+        for (int64_t head = 0; head < heads; ++head) for (int64_t probe = 0; probe < n_probes; ++probe) {
+            const size_t out_index = size_t(page + n_pages * (head + heads * probe));
+            float * out = (float *) ((char *) dst->data + page * dst->nb[0] + head * dst->nb[1] + probe * dst->nb[2]);
+            *out = -INFINITY;
+            if (!eligible || !valid[5 + probe]) continue;
+            const int64_t kv_head = head / (heads / kv_heads);
+            const float old_m = *(const float *) ((const char *) state->data + 0 * state->nb[0] + page * state->nb[1] + head * state->nb[2] + probe * state->nb[3]);
+            const float old_s = *(const float *) ((const char *) state->data + 1 * state->nb[0] + page * state->nb[1] + head * state->nb[2] + probe * state->nb[3]);
+            double chunk_m = -INFINITY, chunk_s = 0.0;
+            for (int64_t row = 0; row < rows; ++row) {
+                if (first_position + row > valid[1 + probe]) continue;
+                const char * encoded = (const char *) keys->data + stream * keys->nb[2] +
+                    (slot * page_size + row) * keys->nb[1];
+                dequantize_row_turbo4_0((const block_turbo4_0 *) encoded, decoded.data(), dim * kv_heads);
+                double dot = 0.0;
+                for (int64_t d = 0; d < dim; ++d) {
+                    const float q = *(const float *) ((const char *) probes->data + d * probes->nb[0] + head * probes->nb[1] + probe * probes->nb[2]);
+                    dot += double(q) * decoded[size_t(kv_head * dim + d)];
+                }
+                double logit = dot * scale;
+                if (softcap > 0.0f) logit = softcap * std::tanh(logit / softcap);
+                if (!std::isfinite(logit)) continue;
+                if (logit > chunk_m) { chunk_s = chunk_s * std::exp(chunk_m - logit) + 1.0; chunk_m = logit; }
+                else chunk_s += std::exp(logit - chunk_m);
+            }
+            if (chunk_s == 0.0 && old_s == 0.0f) continue;
+            const double m = std::max<double>(old_m, chunk_m);
+            const double s = (old_s == 0.0f ? 0.0 : old_s * std::exp(old_m - m)) +
+                (chunk_s == 0.0 ? 0.0 : chunk_s * std::exp(chunk_m - m));
+            if (s > 0.0) {
+                *(float *) ((char *) state->data + page * state->nb[1] + head * state->nb[2] + probe * state->nb[3]) = float(m);
+                *(float *) ((char *) state->data + state->nb[0] + page * state->nb[1] + head * state->nb[2] + probe * state->nb[3]) = float(s);
+                *out = float(m + std::log(s));
+            } else if (old_s > 0.0f) {
+                *out = old_m + std::log(old_s);
+            }
+            (void) out_index;
+        }
+    }
+}
+
+void ggml_compute_forward_kv_page_mass(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_ASSERT(params->ith == 0 && params->nth == 1);
+    const ggml_tensor * state=dst->src[0], * descriptors=dst->src[1], * identity=dst->src[2], * validity=dst->src[3];
+    const int64_t * ids=(const int64_t *)identity->data, * valid=(const int64_t *)validity->data;
+    const int64_t pages=state->ne[1], heads=state->ne[2], probes=state->ne[3];
+    std::vector<uint8_t> eligible(size_t(pages),0);
+    for(int64_t p=0;p<pages;++p){
+        const int64_t * d=(const int64_t *)((const char *)descriptors->data+p*descriptors->nb[1]);
+        const int64_t * exp=ids+2*(p+1);
+        eligible[size_t(p)]=d[7]&&d[0]>=0&&d[5]==exp[0]&&d[6]==exp[1]&&valid[0]==ids[0];
+    }
+    std::vector<double> probs(size_t(pages*heads*probes),0.0);
+    std::vector<double> logs(size_t(pages),0.0);
+    for(int64_t h=0;h<heads;++h)for(int64_t q=0;q<probes;++q){
+        double maxlog=-INFINITY;
+        for(int64_t p=0;p<pages;++p){
+            float m=*(const float *)((const char *)state->data+p*state->nb[1]+h*state->nb[2]+q*state->nb[3]);
+            float z=*(const float *)((const char *)state->data+state->nb[0]+p*state->nb[1]+h*state->nb[2]+q*state->nb[3]);
+            logs[size_t(p)]=eligible[size_t(p)]&&valid[5+q]&&z>0&&std::isfinite(m)&&std::isfinite(z)?double(m)+std::log(double(z)):-INFINITY;
+            maxlog=std::max(maxlog,logs[size_t(p)]);
+        }
+        if(!std::isfinite(maxlog))continue;
+        double denom=0;for(double x:logs)if(std::isfinite(x))denom+=std::exp(x-maxlog);
+        if(!(denom>0)||!std::isfinite(denom))continue;
+        for(int64_t p=0;p<pages;++p)if(std::isfinite(logs[size_t(p)]))probs[size_t(p+pages*(h+heads*q))]=std::exp(logs[size_t(p)]-maxlog)/denom;
+    }
+    auto * out=(ggml_kv_page_rank_record *)dst->data;
+    for(int64_t p=0;p<pages;++p){
+        double peak=0,total=0;int count=0;
+        for(int64_t q=0;q<probes;++q)if(valid[5+q])for(int64_t h=0;h<heads;++h){
+            const float m=*(const float *)((const char *)state->data+p*state->nb[1]+h*state->nb[2]+q*state->nb[3]);
+            const float z=*(const float *)((const char *)state->data+state->nb[0]+p*state->nb[1]+h*state->nb[2]+q*state->nb[3]);
+            double x=probs[size_t(p+pages*(h+heads*q))];
+            ++count;
+            if(eligible[size_t(p)]&&z>0&&std::isfinite(m)&&std::isfinite(z)){peak=std::max(peak,x);total+=x;}
+        }
+        if(eligible[size_t(p)]&&count){
+            const int64_t * d=(const int64_t *)((const char *)descriptors->data+p*descriptors->nb[1]);
+            out[p]={int32_t(d[0]),1u,float(peak),float(total/count)};
+        }else out[p]={-1,0u,0.0f,0.0f};
+    }
+}
+
+void ggml_compute_forward_kv_query_accumulate(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(params->ith == 0 && params->nth == 1);
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * positions = dst->src[1];
+    ggml_tensor * sum = dst->src[2];
+    ggml_tensor * count = dst->src[3];
+    const ggml_tensor * control = dst->src[4];
+    const int64_t turn_id = ((const int64_t *) control->data)[0];
+    const int64_t query_start = ((const int64_t *) control->data)[1];
+    const int64_t query_end = ((const int64_t *) control->data)[2];
+    // Fixed real-row probes survive ubatch splits; they are not coordinatewise
+    // maxima or synthetic Q vectors. A short query may repeat a probe.
+    const int64_t tail_start = query_end - std::min<int64_t>(32, std::max<int64_t>(0, query_end - query_start));
+    const int64_t probe_positions[3] = { tail_start,
+        tail_start + (query_end - tail_start - 1) / 2, query_end - 1 };
+    int64_t * counts = (int64_t *) count->data;
+    if (counts[1] != turn_id) {
+        memset(sum->data, 0, ggml_nbytes(sum));
+        if (sum->ne[2] > 1) {
+            // Missing/cached probe rows are not zero-valued measured Q. NaN
+            // excludes them from ranking until their actual row is captured.
+            std::fill_n((float *) ((char *) sum->data + sum->nb[2]),
+                    size_t(sum->ne[0] * sum->ne[1] * (sum->ne[2] - 1)),
+                    std::numeric_limits<float>::quiet_NaN());
+        }
+        counts[0] = 0;
+        counts[1] = turn_id;
+    }
+    for (int64_t row = 0; row < q->ne[2]; ++row) {
+        const int64_t position = *(const int64_t *) ((const char *) positions->data + row * positions->nb[0]);
+        if (position < query_start || position >= query_end) continue;
+        for (int64_t head = 0; head < q->ne[1]; ++head) {
+            const char * q_row = (const char *) q->data + head * q->nb[1] + row * q->nb[2];
+            char * sum_row = (char *) sum->data + head * sum->nb[1];
+            for (int64_t d = 0; d < q->ne[0]; ++d) {
+                *(float *) (sum_row + d * sum->nb[0]) +=
+                    *(const float *) (q_row + d * q->nb[0]);
+                for (int64_t probe = 1; probe < sum->ne[2]; ++probe) {
+                    if (position == probe_positions[probe - 1]) {
+                        *(float *) (sum_row + probe * sum->nb[2] + d * sum->nb[0]) =
+                            *(const float *) (q_row + d * q->nb[0]);
+                    }
+                }
+            }
+        }
+        counts[0]++;
+    }
+    const float divisor = counts[0] > 0 ? float(counts[0]) : 1.0f;
+    for (int64_t probe = 0; probe < sum->ne[2]; ++probe) {
+      for (int64_t head = 0; head < sum->ne[1]; ++head) {
+        const char * sum_row = (const char *) sum->data + head * sum->nb[1] + probe * sum->nb[2];
+        char * out_row = (char *) dst->data + head * dst->nb[1] + probe * dst->nb[2];
+        for (int64_t d = 0; d < sum->ne[0]; ++d) {
+            *(float *) (out_row + d * dst->nb[0]) = counts[0] == 0 && sum->ne[2] > 1
+                ? std::numeric_limits<float>::quiet_NaN()
+                : *(const float *) (sum_row + d * sum->nb[0]) / (probe == 0 ? divisor : 1.0f);
+        }
+      }
+    }
+}
+
+void ggml_compute_forward_kv_query_probes(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(params->ith == 0 && params->nth == 1);
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * positions = dst->src[1];
+    ggml_tensor * probes = dst->src[2];
+    ggml_tensor * validity = dst->src[3];
+    ggml_kv_query_probe_params controls{};
+    memcpy(&controls, dst->op_params, sizeof(controls));
+    int64_t * metadata = (int64_t *) validity->data;
+    const int64_t generation = controls.generation;
+    const int64_t query_start = controls.query_start;
+    const int64_t query_end = controls.query_end;
+
+    if (metadata[0] != generation) {
+        metadata[0] = generation;
+        for (int slot = 0; slot < 4; ++slot) {
+            metadata[1 + slot] = ggml_kv_query_probe_target(
+                    query_start, query_end, slot, controls.indexed);
+            metadata[5 + slot] = 0;
+        }
+    }
+    for (int slot = 0; slot < 4; ++slot) {
+        const int64_t target = ggml_kv_query_probe_target(
+                query_start, query_end, slot, controls.indexed);
+        if (target < query_start) continue;
+        int64_t row = controls.indexed ? controls.rows[slot] : -1;
+        if (!controls.indexed) {
+            GGML_ASSERT(positions != nullptr);
+            for (int64_t candidate = 0; candidate < q->ne[2]; ++candidate) {
+                const int64_t position = *(const int64_t *) ((const char *) positions->data + candidate * positions->nb[0]);
+                if (position == target) row = candidate;
+            }
+        }
+        if (row >= 0 && row < q->ne[2]) {
+            for (int64_t head = 0; head < q->ne[1]; ++head) {
+                for (int64_t d = 0; d < q->ne[0]; ++d) {
+                    const char * src = (const char *) q->data + d * q->nb[0] +
+                        head * q->nb[1] + row * q->nb[2];
+                    char * dst_row = (char *) probes->data + d * probes->nb[0] +
+                        head * probes->nb[1] + slot * probes->nb[2];
+                    *(float *) dst_row = *(const float *) src;
+                }
+            }
+            metadata[1 + slot] = target;
+            metadata[5 + slot] = 1;
+        }
+    }
+    for (int64_t slot = 0; slot < probes->ne[2]; ++slot) {
+        for (int64_t head = 0; head < probes->ne[1]; ++head) {
+            for (int64_t d = 0; d < probes->ne[0]; ++d) {
+                const char * src = (const char *) probes->data + d * probes->nb[0] +
+                    head * probes->nb[1] + slot * probes->nb[2];
+                char * out = (char *) dst->data + d * dst->nb[0] +
+                    head * dst->nb[1] + slot * dst->nb[2];
+                *(float *) out = *(const float *) src;
+            }
+        }
+    }
+}
+
+// ggml_compute_forward_kv_page_summary
+
+static ggml_fp16_t ggml_kv_page_summary_lower(float value) {
+    return ggml_fp32_to_fp16(std::nextafter(value, -INFINITY));
+}
+
+static ggml_fp16_t ggml_kv_page_summary_upper(float value) {
+    return ggml_fp32_to_fp16(std::nextafter(value, INFINITY));
+}
+
+void ggml_compute_forward_kv_page_summary(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(params->ith >= 0 && params->ith < params->nth);
+    const ggml_tensor * k = dst->src[0];
+    const ggml_tensor * metadata = dst->src[1];
+    const ggml_tensor * catalogue = dst->src[2];
+    GGML_ASSERT(k->type == GGML_TYPE_TURBO4_0 &&
+                metadata->type == GGML_TYPE_I64 && metadata->ne[0] >= 8 &&
+                catalogue->type == GGML_TYPE_F16);
+
+    const int page_size = ggml_get_op_params_i32(dst, 0);
+    const int64_t dim = dst->ne[0];
+    const int64_t n_heads = dst->ne[2];
+    const int64_t n_pages = dst->ne[3];
+    const size_t row_bytes = ggml_row_size(k->type, k->ne[0]);
+    GGML_ASSERT(page_size > 0 && k->ne[0] == dim * n_heads &&
+               k->nb[0] == ggml_type_size(k->type) && k->nb[1] >= row_bytes);
+
+    const int64_t pages_per_thread = (n_pages + params->nth - 1) / params->nth;
+    const int64_t page_begin = std::min<int64_t>(n_pages, pages_per_thread * params->ith);
+    const int64_t page_end = std::min<int64_t>(n_pages, page_begin + pages_per_thread);
+    std::vector<float> decoded(size_t(k->ne[0]));
+    for (int64_t page = page_begin; page < page_end; ++page) {
+        // Copy the previous catalogue page first.  This is what preserves
+        // cold summaries while a resident page is being refreshed.
+        for (int64_t head = 0; head < n_heads; ++head) {
+            for (int64_t coord = 0; coord < dim; ++coord) {
+                const char * src = (const char *) catalogue->data +
+                    coord * catalogue->nb[0] + head * catalogue->nb[2] + page * catalogue->nb[3];
+                char * out = (char *) dst->data +
+                    coord * dst->nb[0] + head * dst->nb[2] + page * dst->nb[3];
+                *(ggml_fp16_t *)(out) = *(const ggml_fp16_t *)(src);
+                *(ggml_fp16_t *)(out + dst->nb[1]) =
+                    *(const ggml_fp16_t *)(src + catalogue->nb[1]);
+                *(ggml_fp16_t *)(out + 2 * dst->nb[1]) =
+                    *(const ggml_fp16_t *)(src + 2 * catalogue->nb[1]);
+            }
+        }
+
+        const int64_t * page_data = (const int64_t *)((const char *) metadata->data +
+                page * metadata->nb[1]);
+        const int64_t physical_slot = page_data[4];
+        const int64_t valid_rows = page_data[1];
+        const int64_t stream = page_data[5];
+        if (page_data[6] == 0 || page_data[7] == 0 || physical_slot < 0 ||
+                stream < 0 || stream >= k->ne[2] || valid_rows <= 0 ||
+                valid_rows > page_size || physical_slot >
+                    (k->ne[1] - valid_rows) / page_size) {
+            continue;
+        }
+
+        std::vector<float> minimum(size_t(dim * n_heads), INFINITY);
+        std::vector<float> maximum(size_t(dim * n_heads), -INFINITY);
+        std::vector<double> sum(size_t(dim * n_heads), 0.0);
+        std::vector<uint8_t> invalid(size_t(dim * n_heads), 0);
+        for (int64_t row = 0; row < valid_rows; ++row) {
+            const char * source = (const char *) k->data + stream * k->nb[2] +
+                (physical_slot * page_size + row) * k->nb[1];
+            dequantize_row_turbo4_0((const block_turbo4_0 *) source,
+                    decoded.data(), k->ne[0]);
+            for (int64_t head = 0; head < n_heads; ++head) {
+                for (int64_t coord = 0; coord < dim; ++coord) {
+                    const size_t index = size_t(head * dim + coord);
+                    const float value = decoded[index];
+                    if (!std::isfinite(value)) {
+                        invalid[index] = 1;
+                    } else {
+                        minimum[index] = std::min(minimum[index], value);
+                        maximum[index] = std::max(maximum[index], value);
+                        sum[index] += value;
+                    }
+                }
+            }
+        }
+        for (int64_t head = 0; head < n_heads; ++head) {
+            for (int64_t coord = 0; coord < dim; ++coord) {
+                const size_t index = size_t(head * dim + coord);
+                char * out = (char *) dst->data + coord * dst->nb[0] +
+                        head * dst->nb[2] + page * dst->nb[3];
+                if (invalid[index] || !std::isfinite(minimum[index]) ||
+                        !std::isfinite(maximum[index])) {
+                    const ggml_fp16_t poison = ggml_fp32_to_fp16(NAN);
+                    *(ggml_fp16_t *)(out) = poison;
+                    *(ggml_fp16_t *)(out + dst->nb[1]) = poison;
+                    *(ggml_fp16_t *)(out + 2 * dst->nb[1]) = poison;
+                } else {
+                    *(ggml_fp16_t *)(out) = ggml_kv_page_summary_lower(minimum[index]);
+                    *(ggml_fp16_t *)(out + dst->nb[1]) = ggml_kv_page_summary_upper(maximum[index]);
+                    *(ggml_fp16_t *)(out + 2 * dst->nb[1]) =
+                        ggml_fp32_to_fp16(float(sum[index] / valid_rows));
+                }
+            }
+        }
+    }
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -8995,7 +9749,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     ggml_vec_dot_t    const kq_vec_dot     = ggml_get_type_traits_cpu(k->type)->vec_dot;
     ggml_to_float_t   const v_to_float     = ggml_get_type_traits(v->type)->to_float;
 
+    const bool turbo4_kv = k->type == GGML_TYPE_TURBO4_0 && v->type == GGML_TYPE_TURBO4_0;
+
     GGML_ASSERT((                            q_to_vec_dot) && "fattn: unsupported K-type");
+    GGML_ASSERT((turbo4_kv ||                 kq_vec_dot) && "fattn: unsupported K-type");
     GGML_ASSERT((v->type == GGML_TYPE_F32 || v_to_float  ) && "fattn: unsupported V-type");
 
     int ith = params->ith;
@@ -9049,7 +9806,12 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             float s; // KQ value
 
             const char * k_data = (const char *) k->data + ( ic*nbk1 + ik2*nbk2 + ik3*nbk3);
-            kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
+            if (turbo4_kv) {
+                dequantize_row_turbo4_0_inv_fwht((const block_turbo4_0 *) k_data, V32, DK);
+                ggml_vec_dot_f32(DK, &s, 0, pq, 0, V32, 0, 1);
+            } else {
+                kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
+            }
 
             s = s*scale; // scale KQ value
 
@@ -11706,8 +12468,11 @@ static void ggml_compute_forward_turbo_wht_f32(
     int direction;
     memcpy(&direction, dst->op_params, sizeof(int));
 
-    const float * s_first = (direction == 0) ? turbo_wht_s1 : turbo_wht_s2;
-    const float * s_second = (direction == 0) ? turbo_wht_s2 : turbo_wht_s1;
+    // CPU is the deterministic reference path. InnerQ calibration is a CUDA
+    // runtime scale, so direction 2 retains the same forward basis here and
+    // applies no unavailable device calibration.
+    const float * s_first = (direction == 0 || direction == 2) ? turbo_wht_s1 : turbo_wht_s2;
+    const float * s_second = (direction == 0 || direction == 2) ? turbo_wht_s2 : turbo_wht_s1;
 
     const int64_t n_total = ggml_nelements(src);
     const int64_t n_groups = n_total / 128;

@@ -51,6 +51,7 @@ void ggml_compute_forward_out_prod(const struct ggml_compute_params * params, st
 void ggml_compute_forward_scale(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_set(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_cpy(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_kv_pack(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_cont(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_get_rows(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_get_rows_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
@@ -83,6 +84,13 @@ void ggml_compute_forward_arange(const struct ggml_compute_params * params, stru
 void ggml_compute_forward_timestep_embedding(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_argsort(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_top_k(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_kv_page_select(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_kv_page_rank(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_kv_page_rerank(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_kv_page_mass(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_kv_query_accumulate(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_kv_query_probes(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_kv_page_summary(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_leaky_relu(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_tri(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_fill(const struct ggml_compute_params * params, struct ggml_tensor * dst);

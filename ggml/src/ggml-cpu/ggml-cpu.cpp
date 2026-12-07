@@ -438,6 +438,88 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+    // The paged Turbo4 variant is intentionally a CUDA-only graph operation;
+    // its opaque physical slab cannot be interpreted by the CPU reference
+    // implementation. Callers qualify the route before graph construction.
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && ggml_flash_attn_ext_is_paged_turbo4(op)) {
+        return false;
+    }
+
+    if (op->op == GGML_OP_KV_PAGE_SELECT) {
+        return op->type == GGML_TYPE_I32 && op->src[0]->type == GGML_TYPE_F32 &&
+            op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_I64 &&
+            op->src[3]->type == GGML_TYPE_I32 && op->src[4]->type == GGML_TYPE_I64;
+    }
+
+    if (op->op == GGML_OP_KV_PAGE_RANK) {
+        return op->type == GGML_TYPE_I64 && op->ne[0] == 2 &&
+            op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F16 &&
+            op->src[2]->type == GGML_TYPE_I64 && op->src[3]->type == GGML_TYPE_I32 &&
+            op->src[4]->type == GGML_TYPE_I64 && op->src[5]->type == GGML_TYPE_F32 &&
+            op->src[6]->type == GGML_TYPE_I64;
+    }
+
+    if (op->op == GGML_OP_KV_PAGE_RERANK) {
+        return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+            op->src[1]->type == GGML_TYPE_TURBO4_0 && op->src[2]->type == GGML_TYPE_TURBO4_0 &&
+            op->src[3]->type == GGML_TYPE_I64 && op->src[4]->type == GGML_TYPE_I64 &&
+            op->src[5]->type == GGML_TYPE_I64 && op->src[6]->type == GGML_TYPE_F32 &&
+            op->src[0]->ne[0] > 0 && op->src[1]->ne[0] % op->src[0]->ne[0] == 0 &&
+            op->src[0]->ne[1] % (op->src[1]->ne[0] / op->src[0]->ne[0]) == 0 &&
+            op->src[1]->ne[0] == op->src[2]->ne[0] && op->src[4]->ne[0] == 2 &&
+            op->src[4]->ne[1] == op->src[3]->ne[1] + 1 && op->src[6]->ne[1] == op->src[3]->ne[1];
+    }
+
+    if (op->op == GGML_OP_KV_PAGE_MASS) {
+        return op->type == GGML_TYPE_I64 && op->ne[0] == 2 && op->src[0]->type == GGML_TYPE_F32 &&
+            op->src[1]->type == GGML_TYPE_I64 && op->src[2]->type == GGML_TYPE_I64 && op->src[3]->type == GGML_TYPE_I64 &&
+            op->src[0]->ne[0] == 2 && op->src[1]->ne[0] == 10 && op->src[1]->ne[1] == op->src[0]->ne[1] &&
+            op->src[2]->ne[0] == 2 && op->src[2]->ne[1] == op->src[0]->ne[1] + 1 && op->src[3]->ne[0] == 9;
+    }
+
+    if (op->op == GGML_OP_KV_QUERY_ACCUMULATE) {
+        return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+            op->src[1]->type == GGML_TYPE_I64 && op->src[2]->type == GGML_TYPE_F32 &&
+            op->src[3]->type == GGML_TYPE_I64 && op->src[4]->type == GGML_TYPE_I64;
+    }
+
+    if (op->op == GGML_OP_KV_QUERY_PROBES) {
+        ggml_kv_query_probe_params capture{};
+        memcpy(&capture, op->op_params, sizeof(capture));
+        return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+            (capture.indexed ? op->src[1] == nullptr :
+                op->src[1] != nullptr && op->src[1]->type == GGML_TYPE_I64 &&
+                op->src[1]->ne[0] == op->src[0]->ne[2]) && op->src[2]->type == GGML_TYPE_F32 &&
+            op->src[3]->type == GGML_TYPE_I64 &&
+            op->src[2]->ne[0] == op->src[0]->ne[0] &&
+            op->src[2]->ne[1] == op->src[0]->ne[1] && op->src[2]->ne[2] == 4 &&
+            ggml_nelements(op->src[3]) == 9;
+    }
+
+    if (op->op == GGML_OP_KV_PAGE_SUMMARY) {
+        return op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_TURBO4_0 &&
+            op->src[1]->type == GGML_TYPE_I64 && op->src[2]->type == GGML_TYPE_F16;
+    }
+
+    if (op->op == GGML_OP_KV_PACK) {
+        const int32_t page_tokens = ggml_get_op_params_i32(op, 0);
+        const ggml_tensor * source = op->src[0];
+        const ggml_tensor * destination = op->src[1];
+        const ggml_tensor * pages = op->src[2];
+        return page_tokens > 0 && source != nullptr && destination != nullptr && pages != nullptr &&
+            source->type == destination->type && source->ne[3] == 1 && destination->ne[3] == 1 &&
+            source->ne[0] == destination->ne[0] && source->ne[1] == destination->ne[1] &&
+            pages->type == GGML_TYPE_I32 && pages->ne[0] == 2 && pages->ne[2] == 1 && pages->ne[3] == 1 &&
+            destination->ne[2] == pages->ne[1] * page_tokens &&
+            ggml_is_contiguous(pages) &&
+            source->nb[0] == ggml_type_size(source->type) &&
+            source->nb[1] == ggml_row_size(source->type, source->ne[0]) &&
+            source->nb[2] == source->nb[1] * source->ne[1] &&
+            destination->nb[0] == ggml_type_size(destination->type) &&
+            destination->nb[1] == ggml_row_size(destination->type, destination->ne[0]) &&
+            destination->nb[2] == destination->nb[1] * destination->ne[1];
+    }
+
     // check extra buffer types
     // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary
     for (int i = 0; i < 4; i++) {
