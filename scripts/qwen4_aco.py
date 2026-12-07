@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -80,10 +81,11 @@ def artifacts(args: argparse.Namespace) -> int:
     return 1 if missing else 0
 
 
-def launch_args(profile: str, model_dir: Path, binary: str, port: int) -> list[str]:
+def launch_args(profile: str, model_dir: Path, binary: str, port: int,
+                expert_cache: str = "4096", ubatch: int = 64) -> list[str]:
     model = str(model_dir / ARTIFACTS[0])
-    common = [binary, "-m", model, "-ngl", "999", "--cpu-moe", "--fit", "off",
-              "-fa", "on", "-np", "1", "-b", "1024", "-ub", "128",
+    common = [binary, "-m", model, "-ngl", "999", "--cpu-moe", "--moe-cache", expert_cache,
+              "--no-repack", "--fit", "off", "-fa", "on", "-np", "1", "-b", "1024", "-ub", str(ubatch),
               "--no-context-shift", "-c", str(CONTEXT), "--host", "127.0.0.1",
               "--port", str(port), "--alias", "qwen4-aco"]
     mtp = ["-md", str(model_dir / MTP_FILE), "-ctkd", "turbo4", "-ctvd", "turbo4",
@@ -94,16 +96,21 @@ def launch_args(profile: str, model_dir: Path, binary: str, port: int) -> list[s
     if profile.startswith("resident-1m"):
         result = common + ["-ctk", "turbo4", "-ctv", "turbo4"]
         return result + (mtp if profile.endswith("-mtp") else [])
-    if profile == "aco-1m":
-        return common + ["-ctk", "turbo4", "-ctv", "turbo4", *mtp,
+    if profile in ("aco-smoke", "aco-1m", "aco-1m-no-mtp"):
+        smoke = profile == "aco-smoke"
+        if smoke:
+            common[common.index("-c") + 1] = "4096"
+        draft = mtp if profile == "aco-1m" else []
+        return common + ["-ctk", "turbo4", "-ctv", "turbo4", *draft,
                          "--kv-pager", "selective", "--kv-router", "qsa",
-                         "--kv-page-size", "256", "--kv-hot-pages", "256",
-                         "--kv-gen-tail", "12288", "--jinja"]
+                         "--kv-page-size", "256", "--kv-hot-pages", "4" if smoke else "256",
+                         "--kv-gen-tail", "256" if smoke else "12288", "--jinja"]
     raise ValueError(profile)
 
 
 def launch(args: argparse.Namespace) -> int:
-    argv = launch_args(args.profile, Path(args.model_dir).expanduser().resolve(), args.server, args.port)
+    argv = launch_args(args.profile, Path(args.model_dir).expanduser().resolve(), args.server, args.port,
+                       args.moe_cache, args.ubatch)
     print(shlex.join(argv))
     if args.execute:
         return subprocess.call(argv)
@@ -179,7 +186,21 @@ def recursive_values(value, wanted: set[str]):
             yield from recursive_values(child, wanted)
 
 
-def extract_offload_evidence(slots: list) -> dict:
+def read_cold_trace(path: Path, offset: int) -> dict:
+    pattern = re.compile(rb"QSA host gather: cold_selected_rows=(\d+) cold_read_bytes=(\d+) cold_packed_bytes=(\d+)")
+    rows = read_bytes = packed_bytes = 0
+    with path.open("rb") as log:
+        log.seek(offset)
+        for line in log:
+            match = pattern.search(line)
+            if match:
+                rows += int(match[1])
+                read_bytes += int(match[2])
+                packed_bytes += int(match[3])
+    return {"cold_selected_rows": rows, "cold_read_bytes": read_bytes, "cold_packed_bytes": packed_bytes}
+
+
+def extract_offload_evidence(slots: list, trace: dict | None = None) -> dict:
     keys = {"mode", "route", "cold_bundle_count", "exact_cold_pages",
             "h2d_useful_bytes", "exact_h2d_useful_bytes", "exact_h2d_aligned_bytes",
             "cold_read_bytes", "promotion_pages"}
@@ -194,7 +215,9 @@ def extract_offload_evidence(slots: list) -> dict:
             except (TypeError, ValueError):
                 pass
         return False
-    cold = positive("cold_bundle_count", "exact_cold_pages")
+    if trace and trace["cold_selected_rows"] > 0:
+        observed.update(trace)
+    cold = positive("cold_bundle_count", "exact_cold_pages", "cold_selected_rows")
     moved = positive("h2d_useful_bytes", "exact_h2d_useful_bytes", "exact_h2d_aligned_bytes", "cold_read_bytes", "promotion_pages")
     return {"markers": observed, "cold_work_observed": cold,
             "host_to_device_or_promotion_observed": moved,
@@ -320,6 +343,8 @@ def benchmark(args: argparse.Namespace) -> int:
             raise SystemExit(f"slot is not empty: {slot}")
     gpu_before = gpu_snapshot()
     process_before = process_snapshot(args.server_pid)
+    log_path = Path(args.startup_log) if args.startup_log else None
+    log_offset = log_path.stat().st_size if log_path and log_path.is_file() else 0
     started = time.monotonic()
     response = http_json(base + "/completion", {
         "prompt": ids, "n_predict": args.max_tokens, "temperature": 0,
@@ -340,10 +365,11 @@ def benchmark(args: argparse.Namespace) -> int:
     gpu_after = gpu_snapshot()
     process_after = process_snapshot(args.server_pid)
     startup_log = None
-    if args.startup_log:
-        log_path = Path(args.startup_log)
+    trace = None
+    if log_path:
         startup_log = {"path": str(log_path.resolve()), "exists": log_path.is_file()}
         if log_path.is_file():
+            trace = read_cold_trace(log_path, log_offset)
             startup_log["text"] = log_path.read_text(errors="replace")[-args.log_tail_chars:]
     output = {
         "profile": args.profile, "timestamp_unix": time.time(),
@@ -356,7 +382,7 @@ def benchmark(args: argparse.Namespace) -> int:
         "expected_answer": expected_answer, "answer_matches": answer_matches,
         "wall_seconds": elapsed, "response": response,
         "slots_after": after_slots, "metrics_text": metrics,
-        "offload_evidence": extract_offload_evidence(after_slots),
+        "offload_evidence": extract_offload_evidence(after_slots, trace),
         "nvidia_smi_before": gpu_before, "nvidia_smi_after": gpu_after,
         "server_process_before": process_before, "server_process_after": process_after,
         "startup_log": startup_log,
@@ -458,10 +484,13 @@ def parser() -> argparse.ArgumentParser:
     ap.set_defaults(func=artifacts)
     lp = sub.add_parser("launch", help="print a matched launch profile; --execute starts it")
     lp.add_argument("--profile", choices=["native-64k", "native-64k-mtp",
-                                            "resident-1m", "resident-1m-mtp", "aco-1m"], required=True)
+                                            "resident-1m", "resident-1m-mtp", "aco-smoke",
+                                            "aco-1m-no-mtp", "aco-1m"], required=True)
     lp.add_argument("--model-dir", required=True)
     lp.add_argument("--server", default="build-aco/bin/llama-server")
     lp.add_argument("--port", type=int, default=8080)
+    lp.add_argument("--moe-cache", default="4096", help="expert cache in MiB, auto, or off")
+    lp.add_argument("--ubatch", type=int, choices=range(1, 129), default=64, metavar="1..128")
     lp.add_argument("--execute", action="store_true")
     lp.set_defaults(func=launch)
     bp = sub.add_parser("benchmark", help="run a deterministic empty-slot completion from token IDs")
