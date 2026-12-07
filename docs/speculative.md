@@ -127,6 +127,31 @@ PLE convolution histories are included in partial rollback. For byte-for-byte
 speculative/non-speculative comparisons, also pass `--ctx-checkpoints 0` so server
 prompt-checkpoint recomputation does not introduce an independent numerical change.
 
+#### Draft K/V placement
+
+`--spec-draft-kv-device` sets draft KV placement for native MTP and external
+draft models. The default `auto` follows the target cache's placement.
+Choose `gpu` to keep draft KV on the device while target KV lives in system
+RAM, or `cpu` to keep draft KV off the GPU. Explicit GPU placement requires
+an available device.
+
+For a Qwen model with native MTP, this configuration keeps Q4_0 target KV
+in CPU RAM and Turbo4 draft KV on the GPU.
+
+```bash
+llama-server -m "$MODEL" -ngl 999 -fa on --no-kv-offload -ctk q4_0 -ctv q4_0 \
+    --spec-type draft-mtp --spec-draft-kv-device gpu \
+    -ctkd turbo4 -ctvd turbo4
+```
+
+With ACO, the target hot set stays on the GPU alongside the draft cache.
+The two allocations size independently. The target uses the admitted GPU page
+count, while native MTP allocates KV for the full per-sequence context. The
+256K and 1M Qwen profiles use GPU Turbo4 for both. [ACO launch settings](aco.md#launch)
+
+The `t4`, `turbo4_0`, and `4` spellings are Buun compatibility aliases for
+draft Turbo4. Other draft cache formats depend on the model and backend.
+
 CopySpec can also be combined with MTP using `--spec-type draft-mtp,copyspec`.
 Both use the same per-sequence lifecycle, including with multiple server slots.
 Copied suffixes do not count as MTP predictions when adjusting adaptive depth;
@@ -462,12 +487,17 @@ Use exactly one of these options:
 ```
 --spec-draft-type-k, -ctkd, --cache-type-k-draft  TYPE
                                         KV cache data type for K for the draft model
-                                        allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1
+                                        allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1, turbo2, turbo3, turbo4, turbo8, turbo3_tcq, turbo2_tcq, turbo1_tcq
+                                        Turbo4 aliases: t4, turbo4_0, 4
                                         (env: LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K)
 --spec-draft-type-v, -ctvd, --cache-type-v-draft  TYPE
                                         KV cache data type for V for the draft model
-                                        allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1
+                                        allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1, turbo2, turbo3, turbo4, turbo8, turbo3_tcq, turbo2_tcq, turbo1_tcq
+                                        Turbo4 aliases: t4, turbo4_0, 4
                                         (env: LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V)
+--spec-draft-kv-device auto|gpu|cpu
+                                        Draft K/V residency: auto follows target, gpu offloads K/Q/V, cpu keeps K/V off the GPU (default: auto)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_KV_DEVICE)
 --spec-draft-override-tensor, -otd, --override-tensor-draft  <tensor name pattern>=<buffer type>,...
                                         override tensor buffer type for draft model
 --spec-draft-cpu-moe, -cmoed, --cpu-moe-draft
