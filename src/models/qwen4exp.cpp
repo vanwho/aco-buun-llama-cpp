@@ -1427,10 +1427,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
         archive_backend = ggml_backend_sched_get_backend(sched, cpu_index);
         GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(archive_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU);
         if (std::getenv("LLAMA_QSA_TRACE_COLD") != nullptr) {
-            archive_ids = ggml_map_custom3_inplace(ctx0, archive_ids, k_cells, v_cells,
-                [](ggml_tensor *, const ggml_tensor * ids, const ggml_tensor * k, const ggml_tensor * v, int, int, void *) {
+            archive_ids = ggml_map_custom3(ctx0, archive_ids, k_cells, v_cells,
+                [](ggml_tensor * dst, const ggml_tensor * ids, const ggml_tensor * k, const ggml_tensor * v, int, int, void *) {
                     const auto * rows = static_cast<const int32_t *>(ids->data);
                     const size_t count = ggml_nelements(ids);
+                    std::copy_n(rows, count, static_cast<int32_t *>(dst->data));
                     const size_t selected = std::count_if(rows, rows + count, [](int32_t row) { return row >= 0; });
                     const size_t row_bytes = k->nb[1] + v->nb[1];
                     LLAMA_LOG_INFO("QSA host gather: cold_selected_rows=%zu cold_read_bytes=%zu cold_packed_bytes=%zu\n",
