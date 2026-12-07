@@ -85,7 +85,8 @@ explicit `--expected-tokens N`. The generator creates its preamble, filler,
 four decoy records, one known answer, and final question with native tokenized
 segments, then composes an exact-count ID sequence. It saves matching metadata
 in `.meta.json`, including seed, SHA256, fact ID, expected answer, distractors,
-and answer/query token offsets. The primary verified fact is placed near 86%
+and answer/query token offsets. The primary fact is placed near 38% on the
+smoke profile so it leaves the 1,024-row hot cache. The gate places it near 86%
 of the input so recall exercises a buried item. These prompts are useful for
 smoke and retention diagnostics, not quality claims on natural text.
 

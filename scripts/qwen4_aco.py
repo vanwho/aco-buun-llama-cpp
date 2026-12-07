@@ -402,7 +402,7 @@ def extract_offload_evidence(slots: list, trace: dict | None = None) -> dict:
             "cold_offload_proven": cold and moved}
 
 
-def build_prompt(tokenize, expected: int, seed: int) -> tuple[list[int], dict]:
+def build_prompt(tokenize, expected: int, seed: int, fact_fraction: float = 0.86) -> tuple[list[int], dict]:
     """Compose exact token IDs from native-tokenized sections and filler blocks."""
     preamble = tokenize("Long-term archive for the Meridian field study. Preserve exact identifiers.\n", True)
     filler = tokenize(
@@ -421,12 +421,11 @@ def build_prompt(tokenize, expected: int, seed: int) -> tuple[list[int], dict]:
     anchors.append({"kind": "fact", "text":
         f"Verified archive entry: {fact_id} has recovery code {fact_value}. This verified entry overrides decoys.\n"})
     query = tokenize(f"Question: what recovery code belongs to {fact_id}? Reply with the code only.\n")
+    fractions, anchors = zip(*sorted(zip((0.08, 0.24, 0.43, 0.66, fact_fraction), anchors), key=lambda pair: pair[0]))
     anchor_tokens = [tokenize(item["text"]) for item in anchors]
     content_budget = expected - len(preamble) - len(query) - sum(map(len, anchor_tokens))
     if content_budget < 0:
         raise ValueError(f"expected count {expected} is too small for facts and query")
-    # Place the fact near the end, while decoys are spread throughout the prefix.
-    fractions = [0.08, 0.24, 0.43, 0.66, 0.86]
     desired = [int(content_budget * x) for x in fractions]
     pieces: list[int] = list(preamble)
     cursor = 0
@@ -473,7 +472,11 @@ def generate_prompt(args: argparse.Namespace) -> int:
         raise SystemExit("--stage synthetic requires --expected-tokens")
     base = args.url.rstrip("/")
     api_key = args.api_key or os.environ.get("LLAMA_API_KEY")
-    ids, facts = build_prompt(lambda content, add=False: tokenize_text(base, content, api_key, add), expected, args.seed)
+    fact_fraction = args.fact_fraction if args.fact_fraction is not None else (0.38 if args.stage == "smoke" else 0.86)
+    if not 0 < fact_fraction < 1:
+        raise SystemExit("--fact-fraction must be strictly between 0 and 1")
+    ids, facts = build_prompt(lambda content, add=False: tokenize_text(base, content, api_key, add),
+                              expected, args.seed, fact_fraction)
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"tokens": ids}, separators=(",", ":")) + "\n")
@@ -716,6 +719,7 @@ def parser() -> argparse.ArgumentParser:
     gp.add_argument("--stage", choices=["smoke", "gate", "synthetic"], default="smoke")
     gp.add_argument("--expected-tokens", type=int)
     gp.add_argument("--seed", type=int, default=42)
+    gp.add_argument("--fact-fraction", type=float, help="relative placement of the expected fact within the prompt")
     gp.add_argument("--api-key")
     gp.add_argument("--output", default="artifacts/qwen4-prompt-token-ids.json")
     gp.add_argument("--metadata")
