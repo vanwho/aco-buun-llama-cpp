@@ -615,3 +615,53 @@ void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
     k_get_rows_back_float<<<block_nums, block_dims, 0, stream>>>(src0_d, src1_d, dst_d, ne00, ne10, ne1);
 }
+
+// A block copies one encoded cell, preserving Turbo4 bytes and all KV heads.
+// This also permits mapped-host reads when the caller provides a mapped device
+// alias. It does not publish writes or manage staging-buffer lifetimes.
+static __global__ void k_gather_encoded_rows(
+        const char * source, size_t source_row_stride, uint32_t source_rows,
+        const int32_t * ids, size_t ids_query_stride,
+        const float * live, size_t live_query_stride,
+        char * output, size_t output_query_stride, size_t output_row_stride,
+        uint32_t row_bytes, uint32_t width, uint64_t rows) {
+    for (uint64_t item = blockIdx.x; item < rows; item += gridDim.x) {
+        const uint64_t query = item / width;
+        const uint32_t slot = uint32_t(item % width);
+        const int32_t id = ((const int32_t *) ((const char *) ids + query * ids_query_stride))[slot];
+        const float valid = ((const float *) ((const char *) live + query * live_query_stride))[slot];
+        const bool copy = valid > 0.0f && id >= 0 && uint32_t(id) < source_rows;
+        char * dst = output + query * output_query_stride + size_t(slot) * output_row_stride;
+        const char * src = copy ? source + size_t(id) * source_row_stride : nullptr;
+        for (uint32_t byte = threadIdx.x; byte < row_bytes; byte += blockDim.x) {
+            dst[byte] = copy ? src[byte] : 0;
+        }
+    }
+}
+
+cudaError_t ggml_cuda_gather_encoded_rows(
+        const void * source, size_t source_row_stride, uint32_t source_rows,
+        const int32_t * ids, size_t ids_query_stride,
+        const float * live, size_t live_query_stride,
+        void * output, size_t output_query_stride, size_t output_row_stride,
+        uint32_t row_bytes, uint32_t width, uint32_t queries, cudaStream_t stream) {
+    if (!source || !ids || !live || !output || !source_rows || !row_bytes || !width || !queries ||
+            source_row_stride < row_bytes || output_row_stride < row_bytes ||
+            ids_query_stride % alignof(int32_t) || live_query_stride % alignof(float) ||
+            ids_query_stride / sizeof(int32_t) < width || live_query_stride / sizeof(float) < width ||
+            size_t(width - 1) > (SIZE_MAX - row_bytes) / output_row_stride ||
+            output_query_stride < size_t(width - 1) * output_row_stride + row_bytes ||
+            size_t(queries - 1) > (SIZE_MAX - size_t(width - 1) * output_row_stride - row_bytes) / output_query_stride ||
+            size_t(source_rows - 1) > (SIZE_MAX - row_bytes) / source_row_stride ||
+            size_t(queries - 1) > (SIZE_MAX - size_t(width) * sizeof(int32_t)) / ids_query_stride ||
+            size_t(queries - 1) > (SIZE_MAX - size_t(width) * sizeof(float)) / live_query_stride) {
+        return cudaErrorInvalidValue;
+    }
+    const uint64_t rows = uint64_t(width) * queries;
+    const uint32_t blocks = uint32_t(rows < 65535 ? rows : 65535);
+    k_gather_encoded_rows<<<blocks, 128, 0, stream>>>(
+        (const char *) source, source_row_stride, source_rows, ids, ids_query_stride,
+        live, live_query_stride, (char *) output, output_query_stride, output_row_stride,
+        row_bytes, width, rows);
+    return cudaGetLastError();
+}

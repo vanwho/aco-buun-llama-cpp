@@ -1,5 +1,6 @@
 #include "ggml-cuda/fattn-paged-turbo4.cuh"
 #include "ggml-cuda/fattn.cuh"
+#include "ggml-cuda/getrows.cuh"
 #include "ggml-backend-impl.h"
 #include "ggml-turbo-wht.h"
 
@@ -23,6 +24,58 @@ static void cuda_check(cudaError_t status, const char * what) {
         std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(status));
         std::abort();
     }
+}
+
+static void test_encoded_sparse_gather(cudaStream_t stream) {
+    constexpr uint32_t rows = 9, width = 5, queries = 2, bytes = 264;
+    constexpr size_t source_stride = 288, row_stride = 280, query_stride = width * row_stride + 16;
+    const int32_t ids[queries][width] = { { 8, 2, -1, 0, 9 }, { 1, 8, 1, 4, 3 } };
+    const float live[queries][width] = { { 1, 1, 1, 0, 1 }, { 1, 0, 1, 1, 1 } };
+    std::vector<uint8_t> source(rows * source_stride), expected(queries * query_stride, 0xa5);
+    for (size_t i = 0; i < source.size(); ++i) source[i] = uint8_t((i * 17 + 3) & 255);
+    for (uint32_t q = 0; q < queries; ++q) {
+        for (uint32_t i = 0; i < width; ++i) {
+            uint8_t * dst = expected.data() + q * query_stride + i * row_stride;
+            if (live[q][i] > 0 && ids[q][i] >= 0 && ids[q][i] < int(rows)) {
+                std::memcpy(dst, source.data() + size_t(ids[q][i]) * source_stride, bytes);
+            } else {
+                std::memset(dst, 0, bytes);
+            }
+        }
+    }
+    void * device_source = nullptr, * device_output = nullptr;
+    int32_t * device_ids = nullptr;
+    float * device_live = nullptr;
+    cuda_check(cudaMalloc(&device_source, source.size()), "encoded source allocation");
+    cuda_check(cudaMalloc(&device_output, expected.size()), "encoded output allocation");
+    cuda_check(cudaMalloc(&device_ids, sizeof(ids)), "encoded ids allocation");
+    cuda_check(cudaMalloc(&device_live, sizeof(live)), "encoded live allocation");
+    cuda_check(cudaMemcpy(device_source, source.data(), source.size(), cudaMemcpyHostToDevice), "encoded source copy");
+    cuda_check(cudaMemcpy(device_ids, ids, sizeof(ids), cudaMemcpyHostToDevice), "encoded ids copy");
+    cuda_check(cudaMemcpy(device_live, live, sizeof(live), cudaMemcpyHostToDevice), "encoded live copy");
+    const auto run = [&](const void * src) {
+        cuda_check(cudaMemsetAsync(device_output, 0xa5, expected.size(), stream), "encoded output clear");
+        cuda_check(ggml_cuda_gather_encoded_rows(src, source_stride, rows, device_ids, sizeof(ids[0]),
+            device_live, sizeof(live[0]), device_output, query_stride, row_stride, bytes, width, queries, stream), "encoded gather");
+        std::vector<uint8_t> actual(expected.size());
+        cuda_check(cudaMemcpyAsync(actual.data(), device_output, actual.size(), cudaMemcpyDeviceToHost, stream), "encoded output copy");
+        cuda_check(cudaStreamSynchronize(stream), "encoded gather synchronize");
+        assert(actual == expected);
+    };
+    assert(ggml_cuda_gather_encoded_rows(device_source, source_stride, rows, device_ids, sizeof(ids[0]),
+        device_live, sizeof(live[0]), device_output, query_stride, bytes - 1, bytes, width, queries, stream) == cudaErrorInvalidValue);
+    run(device_source);
+    int can_map = 0;
+    cuda_check(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, 0), "mapped host capability");
+    if (can_map) {
+        void * host = nullptr, * mapped = nullptr;
+        cuda_check(cudaHostAlloc(&host, source.size(), cudaHostAllocMapped), "mapped source allocation");
+        std::memcpy(host, source.data(), source.size());
+        cuda_check(cudaHostGetDevicePointer(&mapped, host, 0), "mapped source alias");
+        run(mapped);
+        cuda_check(cudaFreeHost(host), "mapped source free");
+    }
+    cudaFree(device_live); cudaFree(device_ids); cudaFree(device_output); cudaFree(device_source);
 }
 
 static float time_paged_attention(
@@ -2098,6 +2151,7 @@ static void run_packed_tail_fill_regression(ggml_backend_t backend) {
 }
 
 int main(int argc, char ** argv) {
+    const bool run_encoded_only = argc == 2 && std::string(argv[1]) == "--encoded-gather-only";
     const bool run_timing = argc == 2 && std::string(argv[1]) == "--timing";
     const bool run_q1_q3_microbench = argc == 2 &&
         std::string(argv[1]) == "--microbench-q1-q3-h4096";
@@ -2105,7 +2159,7 @@ int main(int argc, char ** argv) {
         std::string(argv[1]) == "--microbench-q32-q256";
     const bool run_long_context = argc == 2 &&
         std::string(argv[1]) == "--prefill-long-context-regression";
-    assert(argc == 1 || run_timing || run_q1_q3_microbench ||
+    assert(argc == 1 || run_encoded_only || run_timing || run_q1_q3_microbench ||
         run_q32_q256_cost || run_long_context);
     assert(ggml_cuda_fattn_turbo4_page_table_valid(nullptr, 0, 0) == false);
     assert(ggml_cuda_fattn_turbo4_query_tile_for_count(1) == 1);
@@ -2118,6 +2172,11 @@ int main(int argc, char ** argv) {
 
     ggml_backend_t backend = ggml_backend_cuda_init(0);
     assert(backend != nullptr);
+    test_encoded_sparse_gather(static_cast<ggml_backend_cuda_context *>(backend->context)->stream());
+    if (run_encoded_only) {
+        ggml_backend_free(backend);
+        return 0;
+    }
 
     if (run_q1_q3_microbench) {
         const cudaStream_t stream = static_cast<ggml_backend_cuda_context *>(backend->context)->stream();
