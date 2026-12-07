@@ -39,11 +39,13 @@ enum llama_non_causal_type {
 // forward declaration; full definition in llama-graph.h
 enum llm_ffn_op_type : int;
 
-// Identifies the calibrated V-mean row that corresponds to one logical model layer. Shared-KV
-// drafters can map a draft layer to a differently numbered layer owned by the target model.
+// Identifies the calibrated V-mean row that corresponds to one logical model layer, and the V head
+// stride of the cache rows it is subtracted from. Shared-KV drafters can map a draft layer to a
+// differently numbered layer owned by the target model.
 struct llama_turbo_meansub_ref {
-    int model_id = 0;
-    int layer    = -1;
+    int model_id      = 0;
+    int layer         = -1;
+    int v_head_stride = 0;
 };
 
 struct llama_hparams_posnet {
@@ -112,6 +114,7 @@ struct llama_hparams {
     struct llama_hparams_convnext convnext;
 
     uint32_t n_shortconv_l_cache  = 0;
+    uint32_t n_sconv_channels     = 0;
 
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
@@ -141,6 +144,8 @@ struct llama_hparams {
     float    expert_group_scale   = 0.05f;
     float    expert_weights_scale = 0.0f;
     bool     expert_weights_norm  = false;
+    float    expert_weights_norm_eps = 0.0f; // > 0: weights / (sum + eps), else the sum is clamped
+    bool     expert_router_f32    = false;   // compute the router logits in F32
     uint32_t expert_gating_func   = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
     uint32_t moe_every_n_layers   = 0;
     uint32_t moe_latent_size      = 0;
@@ -239,6 +244,16 @@ struct llama_hparams {
     uint32_t dflash2_conv_group_size  = 0;
     uint32_t dflash2_selector_rank     = 0;
     uint32_t dflash2_selector_top_k    = 0;
+
+    // inkling2
+    uint32_t n_relative        = 0;
+    uint32_t n_relative_extent = 0;
+    uint32_t n_vocab_unpadded  = 0;
+    uint32_t n_vocab_padded    = 0;
+    uint32_t n_log_scale_floor = 0;
+    float    f_log_scale_alpha = 0.0f;
+    float    f_qk_clip         = 0.0f;
+    float    f_relative_clip   = 0.0f;
 
     bool ssm_dt_b_c_rms = false;
 
@@ -502,6 +517,12 @@ struct llama_hparams {
 
     // note: currently only support if either all or none of the layers are MLA
     bool is_mla() const;
+
+    // common 128-padded K/V head width of a turbo KV cache (K only for MLA, whose V is a prefix view of K)
+    uint32_t turbo_head_pad(uint32_t il = 0) const;
+
+    // true if the turbo FA kernels cover that padded width; an MLA head must need no padding
+    bool turbo_head_supported(uint32_t il = 0) const;
 
     uint32_t n_embd_head_k_mla() const;
     uint32_t n_embd_head_v_mla() const;

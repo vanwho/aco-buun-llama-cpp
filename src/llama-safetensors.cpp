@@ -1211,7 +1211,26 @@ llama_safetensors_quant_config llama_safetensors_quant_config::from_json(const l
                 if (!target.is_string()) {
                     throw std::runtime_error("non-string target in " + context);
                 }
-                result.rules_.push_back(make_rule(target.get<std::string>(), group_index));
+                const std::string t = target.get<std::string>();
+                if (t == "Linear" || t.rfind("re:", 0) == 0) {
+                    result.rules_.push_back(make_rule(t, group_index));
+                } else if (t.find('*') != std::string::npos) {
+                    std::string pattern = "re:^";
+                    for (char c : t) {
+                        if (c == '*') {
+                            pattern += ".*";
+                        } else {
+                            if (std::string_view(".^$|()[]{}+?\\").find(c) != std::string_view::npos) {
+                                pattern += '\\';
+                            }
+                            pattern += c;
+                        }
+                    }
+                    pattern += R"((?:$|\.))";
+                    result.rules_.push_back(make_rule(pattern, group_index));
+                } else {
+                    result.rules_.push_back(make_rule(module_prefix_rule(t), group_index));
+                }
             }
         };
 
@@ -1269,7 +1288,14 @@ llama_safetensors_quant_config llama_safetensors_quant_config::from_json(const l
                 group.name     = name;
                 group.modelopt = true;
                 if (type == "float" && bits == 4 && !dynamic && weights.value("group_size", 0U) == 16U &&
-                    input.is_null()) {
+                    (input.is_null() ||
+                     (input.is_object() && input.value("type", std::string()) == "float" &&
+                      input.value("num_bits", 0U) == 4U && !input.value("dynamic", true) &&
+                      input.value("group_size", 0U) == 16U))) {
+                    if (input.is_object()) {
+                        LLAMA_LOG_WARN("%s: ModelOpt MIXED_PRECISION NVFP4 W4A4 group '%s': activation scales are ignored (activations stay unquantized)\n",
+                                       __func__, name.c_str());
+                    }
                     group.format          = llama_safetensors_quant_format::NVFP4_PACK;
                     group.group_size      = 16;
                     group.input_quantized = false;
@@ -1657,73 +1683,90 @@ const llama_safetensors_quant_group * llama_safetensors_quant_config::match(cons
     return group;
 }
 
+// tensor name -> shard file name of a model.safetensors.index.json
+static std::map<std::string, std::string> read_weight_map(const std::filesystem::path & index_path) {
+    nlohmann::json index;  // unordered: weight_map has one key per tensor (see parse_shard)
+    {
+        std::ifstream input(index_path);
+        if (!input) {
+            throw std::runtime_error("failed to open JSON file '" + index_path.string() + "'");
+        }
+        try {
+            index = nlohmann::json::parse(input);
+        } catch (const nlohmann::json::exception & e) {
+            throw std::runtime_error("invalid JSON in '" + index_path.string() + "': " + e.what());
+        }
+    }
+    if (!index.is_object() || !index.contains("weight_map") || !index.at("weight_map").is_object()) {
+        throw std::runtime_error("safetensors index is missing an object-valued weight_map");
+    }
+    std::map<std::string, std::string> result;
+    for (const auto & [tensor_name, shard_json] : index.at("weight_map").items()) {
+        if (!shard_json.is_string()) {
+            throw std::runtime_error("non-string shard name for indexed tensor '" + tensor_name + "'");
+        }
+        result.emplace(tensor_name, shard_json.get<std::string>());
+    }
+    return result;
+}
+
 llama_safetensors_registry llama_safetensors_registry::load(
         const std::filesystem::path & model_dir, llama_safetensors_io_mode io_mode) {
     llama_safetensors_registry result;
-    const auto                 index_path = model_dir / "model.safetensors.index.json";
+    result.io_mode_ = io_mode;
 
+    std::filesystem::path base_dir = model_dir;
     std::map<std::string, std::string> expected_shards;
     std::set<std::string>              shard_names;
-    if (std::filesystem::is_regular_file(index_path)) {
-        nlohmann::json index;  // unordered: weight_map has one key per tensor (see parse_shard)
-        {
-            std::ifstream input(index_path);
-            if (!input) {
-                throw std::runtime_error("failed to open JSON file '" + index_path.string() + "'");
-            }
-            try {
-                index = nlohmann::json::parse(input);
-            } catch (const nlohmann::json::exception & e) {
-                throw std::runtime_error("invalid JSON in '" + index_path.string() + "': " + e.what());
-            }
-        }
-        if (!index.is_object() || !index.contains("weight_map") || !index.at("weight_map").is_object()) {
-            throw std::runtime_error("safetensors index is missing an object-valued weight_map");
-        }
-        for (const auto & [tensor_name, shard_json] : index.at("weight_map").items()) {
-            if (!shard_json.is_string()) {
-                throw std::runtime_error("non-string shard name for indexed tensor '" + tensor_name + "'");
-            }
-            const std::string shard_name = shard_json.get<std::string>();
-            expected_shards.emplace(tensor_name, shard_name);
-            shard_names.insert(shard_name);
-        }
-    } else if (std::filesystem::is_regular_file(model_dir / "model.safetensors")) {
-        shard_names.insert("model.safetensors");
+    std::set<std::string>              side_shards;
+
+    if (std::filesystem::is_regular_file(model_dir) && model_dir.extension() == ".safetensors") {
+        base_dir = model_dir.parent_path();
+        shard_names.insert(model_dir.filename().string());
     } else {
-        // no index and no single file: every *.safetensors in the directory is a shard
-        bool any = false;
-        for (const auto & entry : std::filesystem::directory_iterator(model_dir)) {
-            if (entry.is_regular_file() && entry.path().extension() == ".safetensors") {
-                shard_names.insert(entry.path().filename().string());
-                any = true;
+        const auto index_path = model_dir / "model.safetensors.index.json";
+        if (std::filesystem::is_regular_file(index_path)) {
+            expected_shards = read_weight_map(index_path);
+            for (const auto & [tensor_name, shard_name] : expected_shards) {
+                (void) tensor_name;
+                shard_names.insert(shard_name);
+            }
+        } else if (std::filesystem::is_regular_file(model_dir / "model.safetensors")) {
+            shard_names.insert("model.safetensors");
+        } else {
+            // no index and no single file: every *.safetensors in the directory is a shard
+            bool any = false;
+            for (const auto & entry : std::filesystem::directory_iterator(model_dir)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".safetensors") {
+                    shard_names.insert(entry.path().filename().string());
+                    any = true;
+                }
+            }
+            if (!any) {
+                throw std::runtime_error("model directory has neither model.safetensors nor model.safetensors.index.json");
             }
         }
-        if (!any) {
-            throw std::runtime_error("model directory has neither model.safetensors nor model.safetensors.index.json");
+        // Side files outside the index (exllamav3's ngram_embedding.safetensors, MTP patches, ...):
+        // any other *.safetensors in the directory joins the registry; their tensors are accepted
+        // when the index does not already name them.
+        for (const auto & entry : std::filesystem::directory_iterator(model_dir)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".safetensors") {
+                continue;
+            }
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("model", 0) == 0 || shard_names.count(name)) {
+                continue;   // index shards (or the single model file) are already covered
+            }
+            shard_names.insert(name);
+            side_shards.insert(name);
         }
-    }
-    // Side files outside the index (exllamav3's ngram_embedding.safetensors, MTP patches, ...):
-    // any other *.safetensors in the directory joins the registry; their tensors are accepted
-    // when the index does not already name them.
-    std::set<std::string> side_shards;
-    for (const auto & entry : std::filesystem::directory_iterator(model_dir)) {
-        if (!entry.is_regular_file() || entry.path().extension() != ".safetensors") {
-            continue;
-        }
-        const std::string name = entry.path().filename().string();
-        if (name.rfind("model", 0) == 0 || shard_names.count(name)) {
-            continue;   // index shards (or the single model file) are already covered
-        }
-        shard_names.insert(name);
-        side_shards.insert(name);
     }
 
     size_t recovered_tensors = 0;
     std::string first_recovered;
     for (const std::string & shard_name : shard_names) {
         const uint32_t shard_index = result.shards_.size();
-        parsed_shard   parsed      = parse_shard(checked_shard_path(model_dir, shard_name), shard_index);
+        parsed_shard   parsed      = parse_shard(checked_shard_path(base_dir, shard_name), shard_index);
         result.shards_.push_back(std::move(parsed.shard));
 
         for (const auto & [key, value] : parsed.metadata) {
@@ -1772,19 +1815,54 @@ llama_safetensors_registry llama_safetensors_registry::load(
                        __func__, recovered_tensors, first_recovered.c_str());
     }
 
-    result.files_.reserve(result.shards_.size());
-    for (const llama_safetensors_shard & shard : result.shards_) {
-        result.files_.push_back(std::make_unique<llama_file>(
-            shard.path.string().c_str(), "rb", io_mode == llama_safetensors_io_mode::DIRECT));
+    result.open_files(io_mode);
+    return result;
+}
+
+void llama_safetensors_registry::add_from(
+        const std::filesystem::path & dir, const std::vector<std::string> & tensor_names) {
+    const auto weight_map = read_weight_map(dir / "model.safetensors.index.json");
+    std::map<std::string, std::set<std::string>> wanted; // shard -> tensors taken from it
+    for (const std::string & name : tensor_names) {
+        const auto it = weight_map.find(name);
+        if (it == weight_map.end()) {
+            throw std::runtime_error("'" + dir.string() + "' does not index tensor '" + name + "'");
+        }
+        wanted[it->second].insert(name);
     }
-    if (io_mode == llama_safetensors_io_mode::MMAP && llama_mmap::SUPPORTED) {
-        result.mappings_.reserve(result.shards_.size());
-        for (const auto & file : result.files_) {
-            result.mappings_.push_back(std::make_unique<llama_mmap>(file.get(), 0, false));
+    for (const auto & [shard_name, names] : wanted) {
+        parsed_shard parsed = parse_shard(checked_shard_path(dir, shard_name), uint32_t(shards_.size()));
+        shards_.push_back(std::move(parsed.shard));
+        for (auto & tensor : parsed.tensors) {
+            if (names.count(tensor.name) == 0) {
+                continue;
+            }
+            if (!tensor_index_.emplace(tensor.name, tensors_.size()).second) {
+                throw std::runtime_error("duplicate safetensors tensor '" + tensor.name + "'");
+            }
+            tensors_.push_back(std::move(tensor));
         }
     }
+    for (const std::string & name : tensor_names) {
+        if (tensor_index_.find(name) == tensor_index_.end()) {
+            throw std::runtime_error("weight_map tensor '" + name + "' is missing from its shard");
+        }
+    }
+    open_files(io_mode_);
+}
 
-    return result;
+// opens the shards appended since the last call
+void llama_safetensors_registry::open_files(llama_safetensors_io_mode io_mode) {
+    const size_t first = files_.size();
+    for (size_t i = first; i < shards_.size(); ++i) {
+        files_.push_back(std::make_unique<llama_file>(
+            shards_[i].path.string().c_str(), "rb", io_mode == llama_safetensors_io_mode::DIRECT));
+    }
+    if (io_mode == llama_safetensors_io_mode::MMAP && llama_mmap::SUPPORTED) {
+        for (size_t i = first; i < files_.size(); ++i) {
+            mappings_.push_back(std::make_unique<llama_mmap>(files_[i].get(), 0, false));
+        }
+    }
 }
 
 const llama_safetensors_tensor * llama_safetensors_registry::find(const std::string & name) const {

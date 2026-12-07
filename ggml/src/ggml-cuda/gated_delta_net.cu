@@ -78,6 +78,7 @@ gated_delta_net_cuda(const float * q,
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
 
     ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
 #pragma unroll
     for (int c = 0; c < cols_per_warp; ++c) {
 #pragma unroll
@@ -336,11 +337,11 @@ static void launch_gated_delta_net(
             case 64:
                 GDN_LAUNCH(64);
                 break;
-            case 128:
+            case 128: {
 #if !defined(GGML_USE_HIP)
-                // SM86 prefill: four columns per warp (KDA; !KDA takes the ILP kernel first)
-                if (!input_rows && n_tokens >= 256 &&
-                    ggml_cuda_info().devices[ggml_cuda_get_device()].cc == 860) {
+                // Four columns per warp: SM86 prefill, and SM90+/Blackwell decode/verify (cuts 1024 -> 256 CTAs and 4x q/k traffic).
+                const int gdn_cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+                if (!input_rows && ((n_tokens >= 256 && gdn_cc == 860) || (!KDA && n_tokens <= 8 && gdn_cc >= 800))) {
                     const dim3 paired_grid(H, n_seqs, S_v / (num_warps * 4));
                     const auto paired_launch = ggml_cuda_kernel_launch_params(paired_grid, block_dims, 0, stream);
                     ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, sum_eps_t, false, 4>, paired_launch,
@@ -352,6 +353,7 @@ static void launch_gated_delta_net(
 #endif
                 GDN_LAUNCH(128);
                 break;
+            }
             default:
                 GGML_ABORT("fatal error");
                 break;
@@ -426,6 +428,7 @@ gated_delta_net_cuda_ilp(const float * q,
     float s_shard[NC][rows_per_lane];
 
     ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
 #pragma unroll
     for (int c = 0; c < NC; c++) {
 #pragma unroll
@@ -714,20 +717,38 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const int64_t rq3 = nev3 / neq3;
 
 #if !defined(GGML_USE_HIP)
-    const bool defer_q_l2 = ctx.gdn_deferred_l2.erase(src_q->data) != 0;
-    const bool defer_k_l2 = ctx.gdn_deferred_l2.erase(src_k->data) != 0;
+    bool has_deferred_conv = false;
+    ggml_cuda_gdn_deferred_conv deferred_conv{};
+    if (auto it = ctx.gdn_deferred_convs.find(dst); it != ctx.gdn_deferred_convs.end()) {
+        deferred_conv = it->second;
+        ctx.gdn_deferred_convs.erase(it);
+        has_deferred_conv = true;
+    }
+    const bool defer_q_l2 = !has_deferred_conv && ctx.gdn_deferred_l2.erase(src_q->data) != 0;
+    const bool defer_k_l2 = !has_deferred_conv && ctx.gdn_deferred_l2.erase(src_k->data) != 0;
 #else
+    const bool has_deferred_conv = false;
+    const ggml_cuda_gdn_deferred_conv deferred_conv{};
     const bool defer_q_l2 = false;
     const bool defer_k_l2 = false;
 #endif
     GGML_ASSERT(defer_q_l2 == defer_k_l2);
 
     ggml_cuda_gdn_norm l2_norm, k_norm;
-    const ggml_tensor * packed_q = defer_q_l2 ? ggml_cuda_gdn_norm_input(src_q, l2_norm) : src_q;
-    const ggml_tensor * packed_k = defer_k_l2 ? ggml_cuda_gdn_norm_input(src_k, k_norm) : src_k;
-    GGML_ASSERT(packed_q && packed_k);
-    GGML_ASSERT(l2_norm.eps == k_norm.eps && l2_norm.rms == k_norm.rms && l2_norm.sum_eps == k_norm.sum_eps &&
-                l2_norm.post_scale == k_norm.post_scale);
+    const ggml_tensor * packed_q = src_q;
+    const ggml_tensor * packed_k = src_k;
+    if (has_deferred_conv) {
+        l2_norm.eps        = deferred_conv.norm_eps;
+        l2_norm.post_scale = deferred_conv.norm_post_scale;
+        l2_norm.rms        = deferred_conv.norm_rms;
+        l2_norm.sum_eps    = deferred_conv.norm_sum_eps;
+    } else if (defer_q_l2) {
+        packed_q = ggml_cuda_gdn_norm_input(src_q, l2_norm);
+        packed_k = ggml_cuda_gdn_norm_input(src_k, k_norm);
+        GGML_ASSERT(packed_q && packed_k);
+        GGML_ASSERT(l2_norm.eps == k_norm.eps && l2_norm.rms == k_norm.rms && l2_norm.sum_eps == k_norm.sum_eps &&
+                    l2_norm.post_scale == k_norm.post_scale);
+    }
 
     const float * q_d = (const float *) packed_q->data;
     const float * k_d = (const float *) packed_k->data;
@@ -803,8 +824,52 @@ static void ggml_cuda_op_gated_delta_net_impl(
                               cache != nullptr ? cache->rms_output_bf16 : false,
                               cache != nullptr ? cache->rms_output_int8 : false,
                               cache != nullptr ? cache->rms_output_scale : nullptr,
-                              cache != nullptr ? cache->rms_eps : 0.0f);
+                              cache != nullptr ? cache->rms_eps : 0.0f,
+                              cache != nullptr ? cache->rms_gate_sigmoid : false,
+                              has_deferred_conv ? &deferred_conv : nullptr);
         return;
+    }
+    GGML_ASSERT(!has_deferred_conv);
+
+    // Long prefill with rollback snapshots (e.g. MTP/speculative prefill where K = 1 + n_rs_seq > 1):
+    // run chunked FLA PTX on the prefix [0 .. n_prefix - 1], then step the short tail [n_prefix .. n_tokens - 1]
+    // (length >= K) through the ILP snapshot kernel to produce every rollback plane state[0 .. K - 1].
+    if (!input_rows && keep_rs && (cache == nullptr || cache->rms_output == nullptr)) {
+        const int64_t n_prefix = ggml_cuda_gdn_fla_prefill_prefix_len(
+            cc, kda, K, S_v, H, neqk1, n_tokens, n_seqs);
+        if (n_prefix > 0 && n_prefix < n_tokens) {
+            // Acquire split-FLA scratch fallibly: if the pool cannot fit the ~229 MiB
+            // workspace (e.g. tight VRAM or capture planning), all partial pool allocations
+            // unwind cleanly before any prefix kernel is enqueued and we fall back to the
+            // full-token ILP/serial path below.
+            try {
+                const int64_t n_tail = n_tokens - n_prefix;
+                ggml_cuda_pool_alloc<float> s_mid(ctx.pool(), (size_t) S_v * S_v * H);
+                ggml_cuda_gdn_fla_ptx(ctx, cc, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, s_mid.get(),
+                                      n_prefix, H, neqk1, sq1, sq2, sq3, sv1, sv2, sv3,
+                                      nullptr, l2_norm,
+                                      nullptr, nullptr, false, nullptr, false, false, nullptr, 0.0f);
+
+                const float * q_tail   = q_d   + n_prefix * sq2;
+                const float * k_tail   = k_d   + n_prefix * sq2;
+                const float * v_tail   = v_d   + n_prefix * sv2;
+                const float * g_tail   = g_d   + n_prefix * sb2;
+                const float * b_tail   = b_d   + n_prefix * sb2;
+                float       * dst_tail = dst_d + S_v * H * n_prefix;
+
+                if (launch_gated_delta_net_ilp<true>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
+                        S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, nullptr, state_row_stride, stream)) {
+                    return;
+                }
+                launch_gated_delta_net<false, true>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
+                    S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, stream, nullptr, state_row_stride);
+                return;
+            } catch (const ggml_cuda_pool_alloc_failure &) {
+                // Fall back to full-token recurrent ILP/serial path.
+            }
+        }
     }
 
     // ILP kernel (multiple state columns per warp): scalar gate, S_v 128, multi-token only.

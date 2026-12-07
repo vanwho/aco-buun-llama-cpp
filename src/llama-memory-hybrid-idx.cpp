@@ -563,6 +563,11 @@ bool llama_memory_hybrid_idx::try_seq_cp(
         llama_seq_id seq_id_dst,
         llama_pos p0,
         llama_pos p1) {
+    const uint32_t limit = seq_id_limit();
+    if (seq_id_src < 0 || seq_id_dst < 0 ||
+            (uint32_t) seq_id_src >= limit || (uint32_t) seq_id_dst >= limit) {
+        return false;
+    }
     mutation_scope mutation(this, vbr_operation_kind::sequence_edit,
             vbr_operation_class::state_api, seq_id_dst, p0, p1, mem_idx.get());
     // A shared representative row cannot hold two different pool groupings.
@@ -601,6 +606,11 @@ bool llama_memory_hybrid_idx::try_seq_cp_transient(
         llama_seq_id seq_id_dst,
         llama_pos p0,
         llama_pos p1) {
+    const uint32_t limit = seq_id_limit();
+    if (seq_id_src < 0 || seq_id_dst < 0 ||
+            (uint32_t) seq_id_src >= limit || (uint32_t) seq_id_dst >= limit) {
+        return false;
+    }
     mutation_scope mutation(this, vbr_operation_kind::sequence_edit,
             vbr_operation_class::state_api, seq_id_dst, p0, p1, mem_idx.get());
     if (get_kpool() > 0 && (p0 > 0 || p1 >= 0)) {

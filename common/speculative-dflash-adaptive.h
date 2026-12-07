@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -11,25 +13,121 @@
 // speculation beats target-only.
 class common_speculative_dflash_adaptive {
 public:
-    struct calibration {
-        struct sample { int64_t us = 0; int count = 0; };
-        std::vector<sample> costs;
-        void record(int depth, int64_t us) {
-            if (depth >= (int) costs.size()) { costs.resize(depth + 1); }
-            auto & s = costs[depth];
-            s.us = s.count ? std::min(s.us, us) : us;
-            s.count = std::min(s.count + 1, 3);
+    // Shape costs are steady-cycle means. Verification cost varies per cycle
+    // (offloaded MoE experts miss or hit), so a lifetime minimum keeps the
+    // luckiest cycle of whichever depth ran most and makes that depth sticky.
+    // GGML_DFLASH_DRAFT_COST_MIN=1 restores lifetime-minimum costs.
+    static bool cost_min() {
+        static const bool on = getenv("GGML_DFLASH_DRAFT_COST_MIN") && atoi(getenv("GGML_DFLASH_DRAFT_COST_MIN")) != 0;
+        return on;
+    }
+
+    // Target-only competes like any depth: an offloaded MoE target whose verify
+    // rows cost more than the drafts return decodes faster without drafting.
+    // GGML_DFLASH_DRAFT_OFFRAMP=0 keeps zero a calibration arm only.
+    static bool offramp() {
+        static const bool on = !getenv("GGML_DFLASH_DRAFT_OFFRAMP") || atoi(getenv("GGML_DFLASH_DRAFT_OFFRAMP")) != 0;
+        return on;
+    }
+
+    // Per-shape visit table: tracks warmup (visit 1), capture (visit 2), and
+    // steady replay (visit 3+) independently per (depth, shape_tag) so
+    // alternating warm verify widths (e.g. DSpark truncation) do not reset each
+    // other back to cold setup.
+    struct shape_visits {
+        struct entry { int depth = -1; int64_t tag = 0; int visits = 0; int64_t last_seen = 0; };
+        std::array<entry, 32> entries{};
+        int64_t seq = 0;
+        int visit(int depth, int64_t tag) {
+            ++seq;
+            int slot = 0;
+            int64_t oldest = std::numeric_limits<int64_t>::max();
+            for (int i = 0; i < (int) entries.size(); ++i) {
+                if (entries[i].depth == depth && entries[i].tag == tag) {
+                    entries[i].last_seen = seq;
+                    return ++entries[i].visits;
+                }
+                if (entries[i].depth < 0) {
+                    slot = i;
+                    oldest = -1;
+                } else if (oldest >= 0 && entries[i].last_seen < oldest) {
+                    oldest = entries[i].last_seen;
+                    slot = i;
+                }
+            }
+            entries[slot] = { depth, tag, 1, seq };
+            return 1;
         }
     };
 
-    int depth(int maximum, int minimum = 1, calibration * timing = nullptr) {
+    // Shared by a slot's requests. A depth the controller stops running keeps
+    // whatever it last measured, e.g. a cold server's first request at seconds
+    // per cycle, and a trusted cost is never probed again. Costs expire after
+    // 1024 cycles at other depths, and a cycle four times cheaper than its mean
+    // restarts the mean.
+    struct calibration {
+        struct sample { double us = 0, dev = 0; int count = 0; int64_t at = 0; };
+        std::vector<sample> costs;
+        shape_visits shapes;
+        int64_t ticks = 0;
+        void record(int depth, int64_t us) {
+            if (depth >= (int) costs.size()) { costs.resize(depth + 1); }
+            auto & s = costs[depth];
+            if (cost_min()) {
+                s.us = s.count ? std::min(s.us, double(us)) : us;
+                s.count = std::min(s.count + 1, 3);
+                return;
+            }
+            if (!fresh(s) || us * 4 < s.us) { s.count = 0; s.dev = 0; }
+            s.at = ++ticks;
+            const double prev = s.us;
+            s.count = std::min(s.count + 1, 32);
+            s.us += (us - s.us) / s.count;
+            if (s.count >= 2) {
+                const double diff = std::abs(double(us) - prev);
+                s.dev += (diff - s.dev) / (s.count - 1);
+            }
+        }
+        bool fresh(const sample & s) const { return cost_min() || ticks - s.at <= 1024; }
+        int count(int depth) const {
+            return depth < (int) costs.size() && fresh(costs[depth]) ? costs[depth].count : 0;
+        }
+        // Sweeps reuse a trusted cost without probing it again. Resident GPU
+        // shapes have tight steady cycle times and converge in 2 steady samples
+        // (one 3-cycle probe); noisy offloaded-MoE shapes wait for 8 samples.
+        bool trusted(int depth) const {
+            if (depth >= (int) costs.size() || !fresh(costs[depth])) { return false; }
+            const auto & s = costs[depth];
+            if (cost_min()) { return s.count >= 3; }
+            if (s.count >= 8) { return true; }
+            return s.count >= 2 && s.us > 0.0 && s.dev <= s.us * 0.15;
+        }
+        bool known(int depth) const { return count(depth) >= (cost_min() ? 3 : 1); }
+    };
+
+    int depth(int maximum, int minimum = 1, calibration * timing = nullptr, int max_verify = -1) {
         hardware = timing;
         minimum = std::max(1, minimum);
-        if (ceiling != maximum || floor != minimum) {
+        const int ext = max_verify == 0 ? 0 : std::max(maximum, max_verify);
+        if (ceiling != maximum || floor != minimum || extend_ceiling != ext) {
             ceiling = maximum;
             floor = minimum;
+            extend_ceiling = ext;
             selected = maximum;
+            // When hardware calibration already proves the extended ceiling
+            // sits on a steep cost cliff above the native 8-token DFlash2
+            // block (e.g. T > 8 MMA/MoE transitions), start warm requests at
+            // d=7 instead of burning 4 cycles at the slow ceiling every time.
+            // If d=7 saturates, upward recovery still explores ceiling.
+            if (hardware && ceiling > 7 && floor <= 7 &&
+                    hardware->trusted(ceiling) && hardware->trusted(7) &&
+                    hardware->costs[ceiling].us > hardware->costs[7].us * 1.18) {
+                selected = 7;
+            }
             initial = true;
+            failed_recoveries = 0;
+            recovery_cursor = 0;
+            local_override_us.assign(ceiling + 1, 0.0);
             start_sweep();
         }
         return cap;
@@ -37,44 +135,125 @@ public:
 
     bool searching() const { return sweep; }
 
+    // Tracing: the last ranking (cycle cost, expected tokens per cycle per
+    // candidate) and every timed cycle per depth, steady or not.
+    struct ranked { int depth = 0; double us = 0, emitted = 0; };
+    struct spent  { double us = 0; int cycles = 0, tokens = 0; };
+    std::array<ranked, 8> ranking{};
+    int n_ranked = 0;
+    std::vector<spent> spending;
+
     // Called once per completed cycle, excluding clipped drafts or proposals
     // supplied by another implementation. Emitted includes the target token and
     // any CopySpec extension; accepted counts only our own proposal prefix.
-    void observe(int64_t elapsed_us, int drafted, int accepted, int emitted) {
+    // shape_tag identifies external verify-shape changes (such as KV cache
+    // bucket growth) that invalidate CUDA graph replay even at constant depth.
+    void observe(int64_t elapsed_us, int drafted, int accepted, int emitted, int64_t shape_tag = 0) {
+        // Each distinct (drafted, shape_tag) pays warmup on visit 1 and CUDA
+        // graph capture on visit 2; visit 3+ reflects steady graph replay.
+        const int visits = (hardware ? hardware->shapes : local_shapes).visit(drafted, shape_tag);
+        const bool steady = visits >= 3 || cost_min();
         if (drafted != cap || emitted <= 0 || elapsed_us <= 0) {
             return;
         }
-        if (hardware) { hardware->record(cap, elapsed_us); }
+        if (cap >= (int) spending.size()) { spending.resize(cap + 1); }
+        spending[cap].us += elapsed_us;
+        spending[cap].cycles++;
+        spending[cap].tokens += emitted;
+        if (hardware && steady) { hardware->record(cap, elapsed_us); }
         accepts += accepted;
         saturated += cap > 0 && accepted == cap;
         ++cycles;
+        hold_us += elapsed_us;
+        hold_steady += steady;
+        if (steady) { hold_steady_us += elapsed_us; }
+        hold_extra += std::max(0, emitted - accepted - 1);
+        max_probed = std::max(max_probed, drafted);
         for (int i = 1; i <= drafted && i <= accepted + 1; ++i) {
             ++attempts[i];
             matches[i] += accepted >= i;
         }
         if (sweep) {
             auto & sample = costs[candidate];
-            // Graph/carry setup inflates the first cycles at a new shape. Rank
-            // using its observed steady-cost envelope, not the startup penalty.
-            sample.us = sample.cycles ? std::min(sample.us, elapsed_us) : elapsed_us;
+            if (cost_min()) {
+                sample.us = sample.cycles ? std::min(sample.us, double(elapsed_us)) : elapsed_us;
+            } else if (steady) {
+                sample.us += (elapsed_us - sample.us) / ++sample.steady;
+            } else if (sample.steady == 0) {
+                sample.us = elapsed_us;
+            }
             ++sample.cycles;
+            sample.obs += 1.0;
+            sample.raw_us += (elapsed_us - sample.raw_us) / sample.obs;
             sample.extra += std::max(0, emitted - accepted - 1);
-            const bool timed = hardware && cap < (int) hardware->costs.size() && hardware->costs[cap].count >= 3;
-            const int required = recovering && timed ? 1 : candidate == 0 ? 4 : 3;
-            if (cycles < required) {
+            sample.use_raw = false;
+            const bool timed = hardware && hardware->trusted(cap);
+            // Upward recovery probes need 3 cycles before rejecting a wider
+            // depth on single-cycle noise, but a fully saturated first cycle
+            // already proves the wider shape pays off. Cold uncalibrated shapes
+            // with shared hardware timing run 4 cycles so cycles 3 & 4 yield
+            // two clean steady graph-replay samples in a single request.
+            const bool early_recover = recovering && timed && cap > 0 && accepted >= cap;
+            const bool cold_hw = hardware && !timed && !cost_min();
+            const int required = early_recover ? 1 : (candidate == 0 || cold_hw) ? 4 : 3;
+            // Extend an uncalibrated probe up to 6 cycles when shape transitions
+            // or alternating widths leave it short of steady replay samples
+            // (2 steady samples for shared hardware calibration, 1 for local).
+            const int need_steady = cold_hw ? 2 : (!cost_min() && !timed ? 1 : 0);
+            if (cycles < required || (need_steady > 0 && sample.steady < need_steady && cycles < 6)) {
                 return;
+            }
+            if (!cost_min() && sample.steady == 0 && sample.obs >= 4.0 && sample.raw_us > 0.0) {
+                sample.use_raw = true;
+                if (measured_us(cap) > 0.0 && cap < (int) local_override_us.size()) {
+                    local_override_us[cap] = sample.raw_us;
+                }
+            } else if (!cost_min() && sample.steady > 0 && cap < (int) local_override_us.size()) {
+                local_override_us[cap] = 0.0;
+            }
+            if (!cost_min() && sample.obs > 0.0) {
+                sample.rebuild_ema = (sample.obs - sample.steady) / sample.obs;
             }
             // High-acceptance full-depth drafting already amortizes verification
             // well. Avoid spending a short code response on exploration. This
             // exemption is only for the first window, not periodic rechecks or
-            // a later phase change.
+            // a later phase change. When shared hardware calibration is active
+            // and the off-ramp baseline d=0 has never been measured, still give
+            // d=0 one bounded probe before taking the shortcut; when d=0 is
+            // already trusted and beats ceiling throughput, switch immediately.
+            const bool need_cold_zero = offramp() && hardware && !hardware->trusted(0);
             if (initial && candidate == 0 && cap == ceiling && cap >= 7 &&
                     accepts >= cycles * cap * 0.8) {
-                selected_acceptance = double(accepts) / (cycles * cap);
-                initial = sweep = false;
-                hold = 256;
-                recovery_wait = 16;
+                if (!need_cold_zero) {
+                    // Rank ceiling against any already-priced candidates (e.g.
+                    // trusted intermediate depths and d=0) with zero extra probes.
+                    choose();
+                    cap = selected;
+                    sweep = false;
+                    initial = false;
+                    hold = cap == 0 ? idle_hold() : 256;
+                    idle = cap == 0 ? idle + 1 : 0;
+                    recovery_wait = 16;
+                    clear_sample();
+                    return;
+                }
+                // Skip intermediate drafting depths and measure d=0 once.
                 clear_sample();
+                ++candidate;
+                while (candidate < n_candidates && candidates[candidate] != 0) {
+                    ++candidate;
+                }
+                if (candidate < n_candidates) {
+                    cap = candidates[candidate];
+                    return;
+                }
+                choose();
+                cap = selected;
+                sweep = false;
+                initial = false;
+                hold = cap == 0 ? idle_hold() : 256;
+                idle = cap == 0 ? idle + 1 : 0;
+                recovery_wait = 16;
                 return;
             }
             // Once the middle probe yields at least five tokens per cycle,
@@ -83,13 +262,31 @@ public:
             if (cap == 7 && ceiling > 7) {
                 saturated_native = initial && accepts >= cycles * 4;
             }
+            // Avoid a cold target-only graph capture on single-shot (unshared)
+            // requests when drafting already yields >= 4 tokens/cycle. When
+            // shared hardware calibration is active, measure d=0 once so a fresh
+            // baseline can compete across requests; trusted(0) then skips re-probing.
+            if (initial && cap >= 2 && accepts >= cycles * 3 && (!hardware || hardware->trusted(0))) {
+                skip_initial_offramp = true;
+            }
             clear_sample();
             ++candidate;
-            while (candidate < n_candidates && costs[candidate].cycles) {
+            // a trusted cost spares a probe, but acceptance needs at least one drafting shape per sweep
+            while (candidate < n_candidates && costs[candidate].cycles &&
+                    (candidates[candidate] == 0 || attempts[1] > 0)) {
                 ++candidate;
             }
             if (saturated_native) {
-                while (candidate < n_candidates && candidates[candidate] < 7) {
+                // Only prune tiny batches (d=2, and already-calibrated d=0) when
+                // d=7 emits >= 5 tokens/cycle; keep d=5 (max yield 6) and any
+                // unmeasured shared d=0 baseline.
+                while (candidate < n_candidates && candidates[candidate] < 5 &&
+                        (candidates[candidate] > 0 || !hardware || hardware->trusted(0))) {
+                    ++candidate;
+                }
+            }
+            if (skip_initial_offramp) {
+                while (candidate < n_candidates && candidates[candidate] == 0) {
                     ++candidate;
                 }
             }
@@ -100,8 +297,25 @@ public:
                 cap = selected;
                 sweep = false;
                 initial = false;
-                hold = cap == 0 ? 32 : 256;
-                recovery_wait = recovering && selected == candidates[0] ? 256 : cap >= 7 ? 8 : 16;
+                const bool failed_recovery = recovering && selected == candidates[0];
+                // Preserve the remaining periodic full-sweep deadline across all
+                // upward recoveries (failed or bouncing 5->7->5) so partial
+                // recovery probes cannot indefinitely postpone a full sweep.
+                if (cap == 0) {
+                    hold = idle_hold();
+                    ++idle;
+                } else {
+                    hold = recovering ? std::max(hold, 1) : 256;
+                }
+                if (failed_recovery) {
+                    failed_recoveries = std::min(failed_recoveries + 1, 2);
+                    ++recovery_cursor;
+                    recovery_wait = 16 << failed_recoveries; // 32 -> 64 (not 256)
+                } else {
+                    failed_recoveries = 0;
+                    recovery_cursor = 0;
+                    recovery_wait = cap >= 7 ? 8 : 16;
+                }
             }
             return;
         }
@@ -111,28 +325,76 @@ public:
         // Phase changes deserve a fresh comparison, not an unconditional jump
         // to full depth. Periodic exploration also recovers from target-only.
         bool changed = false;
-        bool probe_up = false;
+        int upward_target = -1;
+        const int before_choose = selected;
         if (cycles >= 8) {
+            // Update the active depth's live CopySpec extension yield, local
+            // steady replay cost, and decayed rebuild-heavy total cycle cost
+            // from real hold-window observations (preserving any shared replay
+            // price for when replay resumes).
+            for (int j = 0; j < n_candidates; ++j) {
+                if (candidates[j] == cap) {
+                    costs[j].extra = costs[j].extra * 0.5 + hold_extra;
+                    costs[j].obs   = costs[j].obs   * 0.5 + cycles;
+                    const double win_us = hold_us / cycles;
+                    const double win_rebuild = double(cycles - hold_steady) / cycles;
+                    costs[j].raw_us = costs[j].raw_us > 0.0
+                        ? costs[j].raw_us * 0.5 + win_us * 0.5 : win_us;
+                    costs[j].rebuild_ema = costs[j].rebuild_ema * 0.5 + win_rebuild * 0.5;
+                    if (!cost_min()) {
+                        // The first hold window after entering a depth pays at most
+                        // 2 one-time entry visits (warmup + capture); don't count
+                        // that initial re-entry as a recurring rebuild.
+                        const bool entry_only = costs[j].hold_windows == 0 && (cycles - hold_steady) <= 2;
+                        ++costs[j].hold_windows;
+                        if (win_rebuild > 0.0 && !entry_only) {
+                            ++costs[j].mixed_windows;
+                        } else if (costs[j].rebuild_ema < 0.04) {
+                            costs[j].mixed_windows = 0;
+                        }
+                        if (costs[j].rebuild_ema < 0.04) {
+                            costs[j].use_raw = false;
+                            if (cap < (int) local_override_us.size()) {
+                                local_override_us[cap] = 0.0;
+                            }
+                        } else if (hold_steady * 2 <= cycles || costs[j].mixed_windows >= 2) {
+                            costs[j].use_raw = true;
+                            if (measured_us(cap) > 0.0 && cap < (int) local_override_us.size()) {
+                                local_override_us[cap] = costs[j].raw_us;
+                            }
+                        }
+                    }
+                }
+            }
             const double acceptance = cap ? double(accepts) / (cycles * cap) : 0.0;
             changed = cap > 0 && acceptance <= 0.50 && selected_acceptance > 0.80;
             // A shallow cap censors the later positions: even unchanged perfect
             // prefix acceptance can conceal a newly useful longer proposal.
             const bool newly_high_match = acceptance >= 0.90 && selected_acceptance < 0.80;
             if (cap > 0 && cap < ceiling && saturated > 0 && (recovery_wait == 0 || newly_high_match)) {
-                const int next = cap < 7 && ceiling > 7 && floor <= 7 ? 7 : ceiling;
-                const double current_us = measured_us(cap);
-                const double next_us = measured_us(next);
-                const double emitted = 1.0 + double(accepts) / cycles;
-                // Only fully accepted prefixes can gain from an unseen tail.
-                // Probe when even this optimistic bound can repay the wider
-                // verification. Known shape costs need only an acceptance probe.
-                const double upper_emitted = emitted + double(saturated) / cycles * (next - cap);
-                probe_up = next_us == 0 || current_us == 0 ||
-                    next_us / upper_emitted < 0.97 * current_us / emitted;
+                const double current_us = effective_us(cap);
+                const double emitted = 1.0 + double(accepts) / cycles + double(hold_extra) / cycles;
+                upward_target = next_upward_target(emitted, double(saturated) / cycles, current_us);
             }
             choose();
             cap = selected;
-            if (cap == 0) { hold = std::min(hold, 32); }
+            if (selected != before_choose) {
+                for (int j = 0; j < n_candidates; ++j) {
+                    if (candidates[j] == selected) { costs[j].hold_windows = 0; }
+                }
+            }
+            if (cap == 0) {
+                hold = std::min(hold, idle_hold());
+                if (before_choose != 0) { ++idle; }
+                stable_windows = 0;
+            } else {
+                bool stable = true;
+                for (int j = 0; j < n_candidates; ++j) {
+                    if (candidates[j] == cap && costs[j].rebuild_ema >= 0.04) { stable = false; }
+                }
+                if (stable && ++stable_windows >= 4) { idle = 0; }
+                else if (!stable) { stable_windows = 0; }
+            }
             for (int i = 1; i <= ceiling; ++i) {
                 attempts[i] *= 0.5;
                 matches[i] *= 0.5;
@@ -142,20 +404,48 @@ public:
         }
         if (hold <= 0 || changed) {
             start_sweep();
-        } else if (probe_up && selected < ceiling) {
-            start_sweep(true);
+        } else if (upward_target > selected && selected == before_choose && selected < ceiling) {
+            start_sweep(true, upward_target);
         }
     }
 
 private:
+    // Target-only holds double while consecutive sweeps keep choosing it: each
+    // recheck drafts at a losing depth.
+    int idle_hold() const {
+        return 32 << std::min(idle, 3);
+    }
+
     double measured_us(int depth) const {
-        if (hardware && depth < (int) hardware->costs.size() && hardware->costs[depth].count >= 3) {
+        if (hardware && hardware->known(depth)) {
             return hardware->costs[depth].us;
         }
         for (int j = 0; j < n_candidates; ++j) {
-            if (candidates[j] == depth && costs[j].cycles) { return costs[j].us; }
+            if (candidates[j] == depth && costs[j].cycles &&
+                    (cost_min() || costs[j].steady > 0)) {
+                return costs[j].us;
+            }
         }
         return 0;
+    }
+
+    double effective_us(int depth) const {
+        for (int j = 0; j < n_candidates; ++j) {
+            if (candidates[j] == depth && costs[j].use_raw && costs[j].raw_us > 0.0) {
+                return costs[j].raw_us;
+            }
+        }
+        if (depth >= 0 && depth < (int) local_override_us.size() && local_override_us[depth] > 0.0) {
+            return local_override_us[depth];
+        }
+        const double replay = measured_us(depth);
+        if (replay > 0.0) { return replay; }
+        for (int j = 0; j < n_candidates; ++j) {
+            if (candidates[j] == depth && costs[j].obs >= 6.0 && costs[j].raw_us > 0.0) {
+                return costs[j].raw_us;
+            }
+        }
+        return 0.0;
     }
 
     void choose() {
@@ -173,12 +463,36 @@ private:
             const double risk = (middle_us / full_us - dominance) / (1.0 - dominance);
             prior = 2 * prior_decay * std::clamp(risk, 0.0, 1.0);
         }
-        const int common_prefix = floor <= 2 ? 2 : floor <= 7 ? 7 : ceiling;
+        const int common_prefix = floor <= 2 ? 2
+            : (use_depth3() && floor <= 3) ? 3
+            : floor <= 5 ? 5 : floor <= 7 ? 7 : ceiling;
         double best_cost = std::numeric_limits<double>::infinity();
         double best_acceptance = 0.0;
+        ranking = {};
+        n_ranked = n_candidates;
+        bool any_priced = false;
+        for (int j = 0; j < n_candidates; ++j) {
+            if (costs[j].cycles > 0 && candidates[j] <= max_probed &&
+                    effective_us(candidates[j]) > 0.0) {
+                any_priced = true;
+                break;
+            }
+        }
         auto consider = [&](int j) {
             const auto & sample = costs[j];
+            ranking[j].depth = candidates[j];
             if (sample.cycles == 0) { return; }
+            // Never select a wider depth that has never been drafted during
+            // this sweep (e.g. ceiling skipped on a warm d=7 start); upward
+            // recovery probes it first if the active depth saturates.
+            if (candidates[j] > max_probed) { return; }
+            // Prefer steady replay cost unless the current hold window is
+            // rebuild-heavy (use_raw) or a 6-cycle probe timed out without a
+            // steady replay; never report/publish rebuild cost as replay price.
+            const double depth_us = measured_us(candidates[j]);
+            const double local_us = effective_us(candidates[j]);
+            if (any_priced && local_us <= 0.0) { return; }
+            const double eval_us = local_us > 0.0 ? local_us : sample.us;
             double accepted = 0.0;
             double survival = 1.0;
             // Estimate conditional survival at each position. A shallow probe
@@ -186,13 +500,16 @@ private:
             // a rejection. Later-position observations remain conditional on
             // reaching that position, so improving prefixes can lift the tail.
             for (int i = 1; i <= candidates[j]; ++i) {
-                const double allowance = i > common_prefix ? prior : 0;
+                const double allowance = (i > common_prefix && attempts[i] > 0.0) ? prior : 0.0;
                 const double n = attempts[i] + allowance;
                 survival *= n ? (matches[i] + allowance) / n : 0.0;
                 accepted += survival;
             }
-            const double emitted = 1.0 + accepted + double(sample.extra) / sample.cycles;
-            const double cost = double(sample.us) / emitted;
+            const double extra_per_cycle = sample.obs > 0.0 ? sample.extra / sample.obs : 0.0;
+            const double emitted = 1.0 + accepted + extra_per_cycle;
+            const double cost = eval_us / emitted;
+            ranking[j].us = sample.use_raw ? 0.0 : depth_us;
+            ranking[j].emitted = emitted;
             if (cost < best_cost * 0.97) {
                 best_cost = cost;
                 selected = candidates[j];
@@ -211,9 +528,125 @@ private:
 
     void clear_sample() {
         cycles = accepts = saturated = 0;
+        hold_us = 0.0;
+        hold_steady_us = 0.0;
+        hold_steady = 0;
+        hold_extra = 0;
     }
 
-    void start_sweep(bool upwards = false) {
+    bool use_depth3() const {
+        if (ceiling < 5 || floor > 3) { return false; }
+        if (ceiling < 7 || floor == 3) { return true; }
+        if (!hardware) { return false; }
+        if (hardware->trusted(3)) { return true; }
+        return hardware->trusted(5) && hardware->trusted(2) &&
+               hardware->costs[5].us > hardware->costs[2].us * 1.25;
+    }
+
+    int next_upward_target(double emitted, double sat_rate, double current_us) const {
+        // Test each higher landmark independently against its optimistic upper
+        // bound (allowing CopySpec suffix extensions up to ceiling+1 when
+        // current depth saturates) and rotate across passing targets on
+        // repeated failed recoveries so an unproductive d=7 cannot hide a
+        // profitable d=5 (or ceiling).
+        std::array<int, 6> targets{};
+        int n = 0;
+        auto push = [&](int d) {
+            if (d > cap && d <= ceiling && d >= floor &&
+                    std::find(targets.begin(), targets.begin() + n, d) == targets.begin() + n) {
+                targets[n++] = d;
+            }
+        };
+        if (cap < 7) {
+            push(7);
+            push(5);
+            if (ceiling < 7) { push((ceiling + 2) / 2); }
+            if (use_depth3()) { push(3); }
+        }
+        push(ceiling);
+        std::array<int, 6> passing{};
+        int n_passing = 0;
+        for (int i = 0; i < n; ++i) {
+            const int d = targets[i];
+            // Don't jump directly from a shallow depth (<7) over a steep T>8
+            // cost cliff unless saturation is genuinely high (>=75%); let d=7
+            // (or d=5/3) handle moderate saturation first.
+            if (cap < 7 && d > 7 && sat_rate < 0.75 && hardware &&
+                    hardware->trusted(d) && hardware->trusted(7) &&
+                    hardware->costs[d].us > hardware->costs[7].us * 1.18) {
+                continue;
+            }
+            const double d_us = (d >= 0 && d < (int) local_override_us.size() && local_override_us[d] > 0.0)
+                ? local_override_us[d] : measured_us(d);
+            const int max_d = extend_ceiling > 0 ? std::max(d, extend_ceiling) : d;
+            const double upper_emitted = emitted + sat_rate * (max_d - cap);
+            if (d_us == 0 || current_us == 0 ||
+                    d_us / upper_emitted < 0.97 * current_us / emitted) {
+                passing[n_passing++] = d;
+            }
+        }
+        if (n_passing == 0) { return -1; }
+        return passing[recovery_cursor % n_passing];
+    }
+
+    int sweep_anchor() const {
+        if (!hardware) { return selected; }
+        std::array<int, 8> marks{};
+        int n = 0;
+        auto push = [&](int d) {
+            if (d >= floor && d <= ceiling &&
+                    std::find(marks.begin(), marks.begin() + n, d) == marks.begin() + n) {
+                marks[n++] = d;
+            }
+        };
+        push(ceiling);
+        push(7);
+        push(5);
+        if (ceiling < 7) { push((ceiling + 2) / 2); }
+        if (use_depth3()) { push(3); }
+        push(2);
+        push(selected);
+        for (int i = 1; i < n; ++i) {
+            const int v = marks[i];
+            int j = i;
+            while (j > 0 && marks[j - 1] < v) {
+                marks[j] = marks[j - 1];
+                --j;
+            }
+            marks[j] = v;
+        }
+
+        // Pick the widest viable landmark so periodic sweeps from a shallow
+        // incumbent still observe acceptance up to every profitable wider shape.
+        // Account for the full verification budget (ceiling+1, allowing CopySpec
+        // suffix extensions): us(d)/(ceiling+1) >= us(s)/(s+1) strictly dominates
+        // depth d even under full extension.
+        for (int i = 0; i < n; ++i) {
+            const int d = marks[i];
+            if (!hardware->trusted(d)) { return d; }
+            // Keep the 1.18x warm-start cliff shortcut for initial sweeps only;
+            // periodic sweeps must still explore any ceiling not excluded by the
+            // exact dominance bound below.
+            if (initial && d > 7 && d > selected && floor <= 7 && hardware->trusted(7) &&
+                    hardware->costs[d].us > hardware->costs[7].us * 1.18) {
+                continue;
+            }
+            bool dominated = false;
+            const int max_d = extend_ceiling > 0 ? std::max(d, extend_ceiling) : d;
+            for (int j = i + 1; j < n; ++j) {
+                const int s = marks[j];
+                if (hardware->trusted(s) &&
+                        hardware->costs[d].us * (s + 1) >= hardware->costs[s].us * (max_d + 1)) {
+                    dominated = true;
+                    break;
+                }
+            }
+            if (!dominated) { return d; }
+        }
+        return selected > 0 ? selected : ceiling;
+    }
+
+    void start_sweep(bool upwards = false, int upward_target = -1) {
         recovering = upwards;
         cost_sample incumbent_cost{};
         if (upwards) {
@@ -230,20 +663,33 @@ private:
             }
             candidates[n_candidates++] = value;
         };
-        // Seven proposals is the native eight-position DFlash2 block. Two
-        // covers low-match verification; the caller's ceiling is always
-        // measured, including when it is below those landmarks.
-        add(selected);
+        // Seven proposals is the native eight-position DFlash2 block. Five
+        // (b=6) covers the medium-acceptance prose/code sweet spot between two
+        // and seven; two covers low-match verification; ceiling is always measured.
         if (upwards) {
-            add(selected < 7 && ceiling > 7 && floor <= 7 ? 7 : ceiling);
+            add(selected);
+            const int next = upward_target > selected ? upward_target
+                : (selected < 7 && ceiling > 7 && floor <= 7 ? 7 : ceiling);
+            add(next);
+            // If d=5 sits between incumbent and next and its cost is already
+            // trusted, include it so choose() can land on the exact optimum
+            // across {incumbent, 5, next} without extra probe cycles.
+            if (selected < 5 && next > 5 && hardware && hardware->trusted(5)) {
+                add(5);
+            }
+            if (selected < 3 && next > 3 && use_depth3() && hardware && hardware->trusted(3)) {
+                add(3);
+            }
         } else {
+            add(sweep_anchor());
+            add(selected);
             add(ceiling);
             add(7);
+            add(5);
+            if (ceiling < 7) { add((ceiling + 2) / 2); }
+            if (use_depth3()) { add(3); }
             add(2);
-            // Preserve the existing persistent choices: target-only was a
-            // calibration arm, not an off-ramp. Zero is only for an explicit
-            // zero ceiling or incompatible minimum/maximum constraints.
-            if (n_candidates == 0) { add(0); }
+            if (offramp() || n_candidates == 0) { add(0); }
         }
         // The hold window already supplied observations of the incumbent. An
         // upward probe should measure the unseen tail immediately, not spend
@@ -251,18 +697,31 @@ private:
         candidate = upwards ? 1 : 0;
         cap = candidates[candidate];
         saturated_native = false;
+        skip_initial_offramp = false;
         sweep = true;
+        stable_windows = 0;
         costs = {};
         if (upwards) {
             costs[0] = incumbent_cost;
+            if (hardware) {
+                for (int j = 2; j < n_candidates; ++j) {
+                    const int d = candidates[j];
+                    if (hardware->trusted(d)) {
+                        costs[j].us = hardware->costs[d].us;
+                        costs[j].cycles = 1;
+                    }
+                }
+            }
         } else {
             attempts.assign(ceiling + 1, 0);
             matches.assign(ceiling + 1, 0);
+            local_override_us.assign(ceiling + 1, 0.0);
+            max_probed = 0;
             prior_decay = 1;
             if (hardware) {
                 for (int j = 0; j < n_candidates; ++j) {
                     const int d = candidates[j];
-                    if (d < (int) hardware->costs.size() && hardware->costs[d].count >= 3) {
+                    if (hardware->trusted(d)) {
                         costs[j].us = hardware->costs[d].us;
                         costs[j].cycles = 1;
                     }
@@ -272,19 +731,27 @@ private:
         clear_sample();
     }
 
-    std::array<int, 6> candidates{};
+    std::array<int, 8> candidates{};
     calibration * hardware = nullptr;
-    struct cost_sample { int64_t us = 0; int cycles = 0, extra = 0; };
-    std::array<cost_sample, 6> costs{};
-    std::vector<double> attempts, matches;
-    int ceiling = -1, floor = 1, cap = 0, selected = 0;
+    struct cost_sample { double us = 0, raw_us = 0, obs = 0, extra = 0, rebuild_ema = 0; int cycles = 0, steady = 0, mixed_windows = 0, hold_windows = 0; bool use_raw = false; };
+    std::array<cost_sample, 8> costs{};
+    std::vector<double> attempts, matches, local_override_us;
+    int ceiling = -1, floor = 1, extend_ceiling = 0, cap = 0, selected = 0;
     int candidate = 0, n_candidates = 0, hold = 0;
+    int idle = 0; // consecutive sweeps that chose target-only
     bool sweep = false;
     bool initial = true;
     bool recovering = false;
     int recovery_wait = 0;
+    int failed_recoveries = 0;
+    int recovery_cursor = 0;
+    int stable_windows = 0;
     bool saturated_native = false;
-    int cycles = 0, accepts = 0, saturated = 0;
+    bool skip_initial_offramp = false;
+    int cycles = 0, accepts = 0, saturated = 0, max_probed = 0;
+    double hold_us = 0.0, hold_steady_us = 0.0;
+    int hold_steady = 0, hold_extra = 0;
+    shape_visits local_shapes;
     double selected_acceptance = 0.0;
     double prior_decay = 1.0;
 };

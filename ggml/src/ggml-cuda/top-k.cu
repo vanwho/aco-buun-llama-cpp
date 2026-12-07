@@ -16,6 +16,435 @@ using namespace cub;
 
 #if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 namespace {
+// 2-stage parallel block top-K for small k (<= 64) and wide rows (e.g., 248K vocab logits
+// in speculative decoding). Packs (ordered_float_desc, ~index) into uint64_t so every
+// element has a strictly unique key matching exact stable (value desc, index asc) order,
+// avoiding full-vocab segmented radix sort while reading src only once.
+__device__ __forceinline__ uint32_t block_top_k_ordered(float v) {
+    uint32_t b = __float_as_uint(v);
+    if (!(b & 0x7fffffffU)) {
+        b = 0; // normalize -0.0f to +0.0f
+    }
+    return b ^ ((b >> 31) ? 0xffffffffU : 0x80000000U);
+}
+
+__device__ __forceinline__ uint64_t block_top_k_pack(float v, int idx) {
+    return (uint64_t(block_top_k_ordered(v)) << 32) | uint32_t(~idx);
+}
+
+// Fast iterative block-max top-K (k <= 32, 256 threads) avoiding cub::BlockRadixSort overhead
+// and its large shared-memory footprint; exact because ~idx makes every non-zero uint64_t key unique.
+template <int ITEMS_PER_THREAD>
+__device__ __forceinline__ void block_top_k_select_max(
+        uint64_t (&loc)[ITEMS_PER_THREAD],
+        uint64_t * s_wmax,
+        uint64_t * out_top,
+        int k) {
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int r = 0; r < k; ++r) {
+        uint64_t best_v = loc[0];
+        int      best_j = 0;
+#pragma unroll
+        for (int j = 1; j < ITEMS_PER_THREAD; ++j) {
+            if (loc[j] > best_v) {
+                best_v = loc[j];
+                best_j = j;
+            }
+        }
+        uint64_t wmax = best_v;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const uint64_t other = __shfl_xor_sync(0xffffffffU, wmax, off);
+            if (other > wmax) {
+                wmax = other;
+            }
+        }
+        if (lane == 0) {
+            s_wmax[warp] = wmax;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            uint64_t gmax = (lane < 8) ? s_wmax[lane] : 0ULL;
+#pragma unroll
+            for (int off = 4; off >= 1; off >>= 1) {
+                const uint64_t other = __shfl_xor_sync(0xffffffffU, gmax, off);
+                if (other > gmax) {
+                    gmax = other;
+                }
+            }
+            if (lane == 0) {
+                s_wmax[0] = gmax;
+                if (out_top) {
+                    out_top[r] = gmax;
+                }
+            }
+        }
+        __syncthreads();
+        const uint64_t gmax = s_wmax[0];
+        if (best_v == gmax && gmax != 0ULL) {
+            loc[best_j] = 0ULL;
+        }
+        __syncthreads();
+    }
+}
+
+// Fast vectorized float4 + iterative block-max Stage 1 for small k (<= 32): zero BlockRadixSort,
+// 128-bit coalesced loads, 32-bit ordered-float pre-filter, ~8.5 KB smem for high SM occupancy.
+static __global__ void block_top_k_stage1_fast(
+        const float * __restrict__ src,
+        uint64_t * __restrict__ tmp_pairs,
+        int ncols,
+        int k,
+        int bpr) {
+    constexpr int BLOCK_SIZE  = 256;
+    constexpr int CHUNK_ELEMS = 1024;
+    constexpr int K_MAX       = 32;
+
+    __shared__ uint64_t s_top[K_MAX];
+    __shared__ uint64_t s_cand[CHUNK_ELEMS + K_MAX];
+    __shared__ uint64_t s_wmax[8];
+    __shared__ int      s_cnt;
+    __shared__ uint64_t s_thresh;
+
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+
+    const int tid       = threadIdx.x;
+    const int lane      = tid & 31;
+    const int row_block = blockIdx.x;
+    const int row       = blockIdx.y;
+
+    if (tid < K_MAX) {
+        s_top[tid] = 0ULL;
+    }
+    if (tid == 0) {
+        s_cnt    = 0;
+        s_thresh = 0ULL;
+    }
+    __syncthreads();
+
+    const float * row_src       = src + size_t(row) * ncols;
+    const int64_t chunk_raw     = (int64_t(ncols) + bpr - 1) / bpr;
+    const int64_t chunk_per_blk = (chunk_raw + 3) & ~int64_t(3);
+    const int64_t slice_begin   = int64_t(row_block) * chunk_per_blk;
+    const int64_t slice_end     = min(int64_t(ncols), slice_begin + chunk_per_blk);
+    const bool    vec4_ok       = (((uintptr_t) row_src & 15) == 0);
+
+    uint64_t thresh    = 0ULL;
+    uint32_t thresh_hi = 0U;
+
+    auto emit_if = [&](bool in_b, float v, int idx) {
+        const uint32_t ord = in_b ? block_top_k_ordered(v) : 0U;
+        uint64_t p = 0ULL;
+        bool keep = false;
+        if (in_b && ord >= thresh_hi) {
+            p = (uint64_t(ord) << 32) | uint32_t(~idx);
+            keep = (p > thresh);
+        }
+        const unsigned mask = __ballot_sync(0xffffffffU, keep);
+        if (mask != 0U) {
+            int w_base = 0;
+            if (lane == 0) {
+                w_base = atomicAdd(&s_cnt, __popc(mask));
+            }
+            w_base = __shfl_sync(0xffffffffU, w_base, 0);
+            if (keep) {
+                const int rank = __popc(mask & ((1U << lane) - 1U));
+                s_cand[w_base + rank] = p;
+            }
+        }
+    };
+
+    for (int64_t base = slice_begin; base < slice_end; base += CHUNK_ELEMS) {
+        const int64_t c4 = base + int64_t(tid) * 4;
+        float vals[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        bool  inb[4]  = { false, false, false, false };
+        if (vec4_ok && c4 + 3 < slice_end) {
+            const float4 v4 = *reinterpret_cast<const float4 *>(row_src + c4);
+            vals[0] = v4.x; vals[1] = v4.y; vals[2] = v4.z; vals[3] = v4.w;
+            inb[0] = inb[1] = inb[2] = inb[3] = true;
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int64_t c = c4 + j;
+                if (c < slice_end) {
+                    vals[j] = row_src[c];
+                    inb[j]  = true;
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            emit_if(inb[j], vals[j], int(c4 + j));
+        }
+        __syncthreads();
+
+        const int cnt = s_cnt;
+        __syncthreads();
+        if (cnt > 0) {
+            if (cnt <= 32) {
+                if (tid == 0) {
+                    for (int idx = 0; idx < cnt; ++idx) {
+                        const uint64_t p = s_cand[idx];
+                        if (p > s_top[k - 1]) {
+                            int pos = k - 1;
+                            while (pos > 0 && p > s_top[pos - 1]) {
+                                s_top[pos] = s_top[pos - 1];
+                                --pos;
+                            }
+                            s_top[pos] = p;
+                        }
+                    }
+                    s_thresh = s_top[k - 1];
+                    s_cnt    = 0;
+                }
+                __syncthreads();
+                thresh    = s_thresh;
+                thresh_hi = uint32_t(thresh >> 32);
+            } else {
+                if (tid < k) {
+                    s_cand[cnt + tid] = s_top[tid];
+                }
+                __syncthreads();
+                const int total = cnt + k;
+                uint64_t loc[5];
+#pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    const int pos = tid + j * BLOCK_SIZE;
+                    loc[j] = (pos < total) ? s_cand[pos] : 0ULL;
+                }
+                block_top_k_select_max<5>(loc, s_wmax, s_top, k);
+                if (tid == 0) {
+                    s_thresh = s_top[k - 1];
+                    s_cnt    = 0;
+                }
+                __syncthreads();
+                thresh    = s_thresh;
+                thresh_hi = uint32_t(thresh >> 32);
+            }
+        }
+    }
+
+    if (tid < k) {
+        tmp_pairs[(size_t(row) * bpr + row_block) * k + tid] = s_top[tid];
+    }
+}
+
+static __global__ void block_top_k_stage2_fast(
+        const uint64_t * __restrict__ tmp_pairs,
+        int * __restrict__ dst,
+        int k,
+        int bpr) {
+    constexpr int BLOCK_SIZE = 256;
+    __shared__ uint64_t s_top[32];
+    __shared__ uint64_t s_wmax[8];
+
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+
+    const int tid   = threadIdx.x;
+    const int row   = blockIdx.x;
+    const int total = bpr * k;
+    const uint64_t * row_tmp = tmp_pairs + size_t(row) * total;
+
+    uint64_t loc[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int pos = tid + j * BLOCK_SIZE;
+        loc[j] = (pos < total) ? row_tmp[pos] : 0ULL;
+    }
+    block_top_k_select_max<4>(loc, s_wmax, s_top, k);
+    if (tid < k) {
+        dst[size_t(row) * k + tid] = int(~uint32_t(s_top[tid] & 0xffffffffULL));
+    }
+}
+
+static __global__ void block_top_k_stage1(
+        const float * __restrict__ src,
+        uint64_t * __restrict__ tmp_pairs,
+        int ncols,
+        int k,
+        int bpr) {
+    constexpr int BLOCK_SIZE  = 256;
+    constexpr int CHUNK_ELEMS = 512;
+    constexpr int K_MAX       = 64;
+    constexpr int SORT_ITEMS  = 3; // 256 * 3 = 768 >= CHUNK_ELEMS + K_MAX (576)
+    using BlockSort = cub::BlockRadixSort<uint64_t, BLOCK_SIZE, SORT_ITEMS>;
+
+    __shared__ uint64_t s_top[K_MAX];
+    __shared__ uint64_t s_cand[CHUNK_ELEMS];
+    __shared__ int      s_cnt;
+    __shared__ uint64_t s_thresh;
+    __shared__ typename BlockSort::TempStorage sort_tmp;
+
+    const int tid       = threadIdx.x;
+    const int lane      = tid & 31;
+    const int row_block = blockIdx.x;
+    const int row       = blockIdx.y;
+
+    if (tid < K_MAX) {
+        s_top[tid] = 0ULL;
+    }
+    if (tid == 0) {
+        s_cnt    = 0;
+        s_thresh = 0ULL;
+    }
+    __syncthreads();
+
+    const float * row_src       = src + size_t(row) * ncols;
+    const int64_t chunk_per_blk = (int64_t(ncols) + bpr - 1) / bpr;
+    const int64_t slice_begin   = int64_t(row_block) * chunk_per_blk;
+    const int64_t slice_end     = min(int64_t(ncols), slice_begin + chunk_per_blk);
+
+    uint64_t thresh = 0ULL;
+
+    for (int64_t base = slice_begin; base < slice_end; base += CHUNK_ELEMS) {
+        for (int s = 0; s < 2; ++s) {
+            const int64_t c = base + s * BLOCK_SIZE + tid;
+            const uint64_t p = (c < slice_end) ? block_top_k_pack(row_src[c], int(c)) : 0ULL;
+            const bool keep = (p > thresh);
+            const unsigned mask = __ballot_sync(0xffffffffU, keep);
+            if (mask != 0U) {
+                int w_base = 0;
+                if (lane == 0) {
+                    w_base = atomicAdd(&s_cnt, __popc(mask));
+                }
+                w_base = __shfl_sync(0xffffffffU, w_base, 0);
+                if (keep) {
+                    const int rank = __popc(mask & ((1U << lane) - 1U));
+                    s_cand[w_base + rank] = p;
+                }
+            }
+        }
+        __syncthreads();
+
+        const int cnt = s_cnt;
+        __syncthreads();
+        if (cnt > 0) {
+            if (cnt <= 32) {
+                if (tid == 0) {
+                    for (int idx = 0; idx < cnt; ++idx) {
+                        const uint64_t p = s_cand[idx];
+                        if (p > s_top[k - 1]) {
+                            int pos = k - 1;
+                            while (pos > 0 && p > s_top[pos - 1]) {
+                                s_top[pos] = s_top[pos - 1];
+                                --pos;
+                            }
+                            s_top[pos] = p;
+                        }
+                    }
+                    s_thresh = s_top[k - 1];
+                    s_cnt    = 0;
+                }
+                __syncthreads();
+                thresh = s_thresh;
+            } else {
+                const int total = cnt + k;
+                uint64_t keys[SORT_ITEMS];
+#pragma unroll
+                for (int j = 0; j < SORT_ITEMS; ++j) {
+                    const int pos = tid * SORT_ITEMS + j;
+                    if (pos < cnt) {
+                        keys[j] = s_cand[pos];
+                    } else if (pos < total) {
+                        keys[j] = s_top[pos - cnt];
+                    } else {
+                        keys[j] = 0ULL;
+                    }
+                }
+                __syncthreads();
+                BlockSort(sort_tmp).SortDescending(keys);
+#pragma unroll
+                for (int j = 0; j < SORT_ITEMS; ++j) {
+                    const int pos = tid * SORT_ITEMS + j;
+                    if (pos < k) {
+                        s_top[pos] = keys[j];
+                    }
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    s_thresh = s_top[k - 1];
+                    s_cnt    = 0;
+                }
+                __syncthreads();
+                thresh = s_thresh;
+            }
+        }
+    }
+
+    if (tid < k) {
+        tmp_pairs[(size_t(row) * bpr + row_block) * k + tid] = s_top[tid];
+    }
+}
+
+static __global__ void block_top_k_stage2(
+        const uint64_t * __restrict__ tmp_pairs,
+        int * __restrict__ dst,
+        int k,
+        int bpr) {
+    constexpr int BLOCK_SIZE = 256;
+    constexpr int SORT_ITEMS = 4; // 256 * 4 = 1024 >= bpr * k
+    using BlockSort = cub::BlockRadixSort<uint64_t, BLOCK_SIZE, SORT_ITEMS>;
+
+    __shared__ typename BlockSort::TempStorage sort_tmp;
+
+    const int tid   = threadIdx.x;
+    const int row   = blockIdx.x;
+    const int total = bpr * k;
+    const uint64_t * row_tmp = tmp_pairs + size_t(row) * total;
+    int * row_dst = dst + size_t(row) * k;
+
+    uint64_t keys[SORT_ITEMS];
+#pragma unroll
+    for (int j = 0; j < SORT_ITEMS; ++j) {
+        const int pos = tid * SORT_ITEMS + j;
+        keys[j] = (pos < total) ? row_tmp[pos] : 0ULL;
+    }
+    BlockSort(sort_tmp).SortDescending(keys);
+#pragma unroll
+    for (int j = 0; j < SORT_ITEMS; ++j) {
+        const int pos = tid * SORT_ITEMS + j;
+        if (pos < k) {
+            row_dst[pos] = int(~uint32_t(keys[j] & 0xffffffffULL));
+        }
+    }
+}
+
+static bool block_top_k_wins(int64_t ncols, int64_t nrows, int64_t k) {
+    return ncols > 4096 && ncols <= INT_MAX && nrows >= 1 && nrows <= 64 && k >= 1 && k <= 64 && k <= ncols;
+}
+
+static void block_top_k_launch(
+        ggml_cuda_pool & pool,
+        const float * src,
+        int * dst,
+        int ncols,
+        int nrows,
+        int k,
+        cudaStream_t stream) {
+    int bpr = 1024 / k;
+    if (bpr > 64) {
+        bpr = 64;
+    }
+    const int max_bpr = std::max(1, (ncols + 511) / 512);
+    if (bpr > max_bpr) {
+        bpr = max_bpr;
+    }
+    ggml_cuda_pool_alloc<uint64_t> tmp_alloc(pool, size_t(nrows) * bpr * k);
+    if (k <= 32) {
+        const ggml_cuda_kernel_launch_params p1(dim3(bpr, nrows), dim3(256), 0, stream);
+        const ggml_cuda_kernel_launch_params p2(dim3(nrows), dim3(256), 0, stream);
+        ggml_cuda_kernel_launch(block_top_k_stage1_fast, p1, src, tmp_alloc.get(), ncols, k, bpr);
+        ggml_cuda_kernel_launch(block_top_k_stage2_fast, p2, tmp_alloc.get(), dst, k, bpr);
+    } else {
+        block_top_k_stage1<<<dim3(bpr, nrows), 256, 0, stream>>>(src, tmp_alloc.get(), ncols, k, bpr);
+        block_top_k_stage2<<<dim3(nrows), 256, 0, stream>>>(tmp_alloc.get(), dst, k, bpr);
+    }
+}
+
 // Keep score keys in registers across radix passes, then write the k survivors unordered.
 constexpr int register_top_k_threads=1024;
 __device__ uint32_t register_top_k_ordered(uint32_t b) {
@@ -435,8 +864,18 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
     GGML_ASSERT(!stable || k <= 64);
 #if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // For wide vocabularies with small batch (e.g. 32K..248K DFlash2 draft heads, nrows<=16),
+    // multi-CTA block_top_k fills all SMs (~7 us) vs single-CTA-per-row register_top_k (~55 us).
+    if (ncols >= 16384 && nrows <= 16 && k <= 32 && block_top_k_wins(ncols, nrows, k)) {
+        block_top_k_launch(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
+        return;
+    }
     if (!stable && register_top_k_wins(ncols, nrows, k)) {
         register_top_k_launch(src0_d, dst_d, ncols, nrows, k, stream);
+        return;
+    }
+    if (block_top_k_wins(ncols, nrows, k)) {
+        block_top_k_launch(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
         return;
     }
 #endif

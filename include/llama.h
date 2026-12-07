@@ -766,6 +766,8 @@ extern "C" {
     LLAMA_API int32_t llama_model_dflash_target_layer_ids (const struct llama_model * model, int32_t * layer_ids, int32_t capacity);
     // true if a dflash-arch drafter carries the DSpark Markov-head tensors (markov_w1/w2)
     LLAMA_API bool    llama_model_dspark_has_markov_head  (const struct llama_model * model);
+    LLAMA_API bool    llama_model_dspark_has_dflare       (const struct llama_model * model);
+    LLAMA_API bool    llama_model_dspark_has_rnn_markov   (const struct llama_model * model);
 
     // Returns true if the model contains an encoder that requires llama_encode() call
     LLAMA_API bool llama_model_has_encoder(const struct llama_model * model);
@@ -1506,6 +1508,9 @@ extern "C" {
     // to restore the model default. Does not change the model or reserved
     // maximum capacity. Call between decodes.
     LLAMA_API void llama_set_dflash_block_size(struct llama_context * ctx, int n);
+    // DSpark: proposal rows the caller reads per block (the drafter heads skip the
+    // rest, which stay zero), zero = every row. Call between decodes.
+    LLAMA_API void llama_set_dflash_n_emit(struct llama_context * ctx, int n);
 
     // Upstream block-diffusion drafter (arch "dflash"): build the in-graph top-K/argmax
     // tail on the drafter's decode graph. When enabled, the full-vocab logits transfer
@@ -1535,6 +1540,18 @@ extern "C" {
     LLAMA_API void    llama_set_dflash_inject_stage(struct llama_context * ctx, void * stage);
     LLAMA_API void    llama_set_dflash_inject_rows(struct llama_context * ctx, const int32_t * rows, int32_t n);
 
+    // MTP device-resident hidden-state staging: keeps t_h_nextn on GPU between
+    // target decode and draft process() on long prompt prefills, avoiding the
+    // GPU->Host->Host->GPU round-trip while preserving transparent host readback.
+    struct llama_mtp_h_override {
+        int32_t       row_idx;
+        const float * data;
+    };
+    LLAMA_API bool    llama_mtp_h_stage_init(struct llama_context * ctx_tgt, struct llama_context * ctx_dft);
+    LLAMA_API int32_t llama_mtp_h_stage_valid_n(const struct llama_context * ctx_tgt);
+    LLAMA_API bool    llama_mtp_set_h_feed(struct llama_context * ctx_dft, struct llama_context * ctx_tgt,
+                                           const struct llama_mtp_h_override * overrides, int32_t n_overrides);
+
     // Upstream drafter single-graph fused cycle (phase C). The carry tensor (allocated by
     // stage_init when n_carry_rows > 0, TARGET ctx) holds deferred inject rows copied out
     // of the capture stage (D2D) so they survive the next target decode. The DRAFTER's
@@ -1543,7 +1560,9 @@ extern "C" {
     // one constant-topology graph per generation cycle. n_inject = 0 disables (default).
     LLAMA_API void *  llama_dflash_draft_stage_carry_tensor(struct llama_context * ctx);
     LLAMA_API bool    llama_dflash_draft_stage_carry(struct llama_context * ctx, int32_t src_row0, int32_t n_rows, int32_t dst_row0);
+    LLAMA_API bool    llama_dflash_draft_stage_carry_on(struct llama_context * ctx, struct llama_context * ctx_dft, int32_t src_row0, int32_t n_rows, int32_t dst_row0);
     LLAMA_API void    llama_set_dflash_oneg_inject(struct llama_context * ctx, void * carry, int32_t n_inject);
+    LLAMA_API void    llama_dspark_f_rnn_seq_cp(struct llama_context * ctx, llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
 
     // true when the dflash drafter runs on the DeepSeek-V4 DSpark backbone (its fused
     // single-graph cycle has its own kill switch, GGML_DFLASH_ONEGRAPH_DSV4)
@@ -1691,6 +1710,13 @@ extern "C" {
     // Drafter: populate missing or already-borrowed tok_embd/output tensors from src.
     // Distinct tensors owned by a self-contained drafter are left unchanged.
     LLAMA_API void llama_model_share_tensors(struct llama_model * dst, const struct llama_model * src);
+
+    // Ingest prompt/generated tokens into the narrowed DFlash2 draft LM head's
+    // dynamic OOV supplement (no-op when full head is active). Target-lossless.
+    LLAMA_API void llama_model_dflash2_draft_vocab_ingest(
+            struct llama_model * model,
+            const llama_token  * tokens,
+            int32_t              n_tokens);
 
     //
     // backend sampling API [EXPERIMENTAL]
@@ -2224,6 +2250,7 @@ extern "C" {
     };
 
     LLAMA_API struct llama_perf_context_data llama_perf_context      (const struct llama_context * ctx);
+    LLAMA_API int64_t                        llama_perf_context_graph_builds(const struct llama_context * ctx);
     LLAMA_API void                           llama_perf_context_print(const struct llama_context * ctx);
     LLAMA_API void                           llama_perf_context_reset(      struct llama_context * ctx);
 

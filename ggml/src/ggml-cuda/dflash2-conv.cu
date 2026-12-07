@@ -5,12 +5,17 @@ static __device__ __forceinline__ float dflash2_base_to_f32(BaseT value) {
     return (float) value;
 }
 
+template <>
+__device__ __forceinline__ float dflash2_base_to_f32<nv_bfloat16>(nv_bfloat16 value) {
+    return __bfloat162float(value);
+}
+
 template <typename BaseT>
 static __global__ void dflash2_conv_f32(
-        const float * __restrict__ hidden,
-        const float * __restrict__ projected,
-        const BaseT * __restrict__ base,
-        float * __restrict__ dst,
+        const float * hidden,
+        const float * projected,
+        const BaseT * base,
+        float * dst,
         int64_t n_embd,
         int64_t n_tokens,
         int64_t n_groups,
@@ -21,6 +26,7 @@ static __global__ void dflash2_conv_f32(
     if (i >= n_embd*n_tokens) {
         return;
     }
+    ggml_cuda_pdl_sync();
     const int64_t token = i / n_embd;
     const int64_t ch    = i - token*n_embd;
     const int64_t group = ch / group_size;
@@ -55,6 +61,11 @@ void ggml_cuda_op_dflash2_conv(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         ggml_cuda_kernel_launch(dflash2_conv_f32<half>, launch,
                 (const float *) hidden->data, (const float *) projected->data,
                 (const half *) base->data, (float *) dst->data,
+                n_embd, n_tokens, n_groups, side, group_size, block_size);
+    } else if (base->type == GGML_TYPE_BF16) {
+        ggml_cuda_kernel_launch(dflash2_conv_f32<nv_bfloat16>, launch,
+                (const float *) hidden->data, (const float *) projected->data,
+                (const nv_bfloat16 *) base->data, (float *) dst->data,
                 n_embd, n_tokens, n_groups, side, group_size, block_size);
     } else {
         GGML_ASSERT(base->type == GGML_TYPE_F32);

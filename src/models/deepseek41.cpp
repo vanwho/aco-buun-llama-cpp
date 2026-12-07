@@ -4,11 +4,16 @@
 #include "llama-kv-cache-dsv4.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
+#include <deque>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 // ref: deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py, engram.py
 // LLAMA_DSV41_SPARSE=0 disables the sparse attention path (see build_attention41)
@@ -147,6 +152,21 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
     const int64_t n_idx_embd      = hparams.indexer_head_size;
     const int64_t n_idx_head      = hparams.indexer_n_head;
 
+    // EXL3 svh ("scale", [n]) / suh ("input_scale", [k]) vectors, one per group for the stacked wo_a; the generic
+    // loader covers wq_a, wq_b, the experts and output
+    const auto create_exl3_side = [&](const LLM_TN_IMPL & name, const ggml_tensor * weight, int64_t n) -> ggml_tensor * {
+        if (weight == nullptr || !ggml_type_is_exl3(weight->type)) {
+            return nullptr;
+        }
+        return weight->ne[2] > 1 ? create_tensor(name, { n, weight->ne[2] }, 0) : create_tensor(name, { n }, 0);
+    };
+    const auto create_exl3_sides = [&](llm_tensor tensor, int il, ggml_tensor * weight, ggml_tensor *& scale, ggml_tensor *& in_scale) {
+        if (weight) {
+            scale    = create_exl3_side(tn(tensor, "scale", il),       weight, weight->ne[1]);
+            in_scale = create_exl3_side(tn(tensor, "input_scale", il), weight, weight->ne[0]);
+        }
+    };
+
     tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
@@ -184,6 +204,9 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         layer.attn_kv_norm  = create_tensor(tn(LLM_TENSOR_ATTN_KV_NORM,  "weight", i), {n_embd_head}, 0);
         layer.wo_a          = create_tensor(tn(LLM_TENSOR_ATTN_OUT_A,    "weight", i), {n_head * n_embd_head / o_groups, o_lora_rank, o_groups}, TENSOR_ALLOW_RESHAPE);
         layer.wo_b          = create_tensor(tn(LLM_TENSOR_ATTN_OUT_B,    "weight", i), {o_groups * o_lora_rank, n_embd}, 0);
+        create_exl3_sides(LLM_TENSOR_ATTN_KV,    i, layer.wkv,  layer.wkv_s,  layer.wkv_in_s);
+        create_exl3_sides(LLM_TENSOR_ATTN_OUT_A, i, layer.wo_a, layer.wo_a_s, layer.wo_a_in_s);
+        create_exl3_sides(LLM_TENSOR_ATTN_OUT_B, i, layer.wo_b, layer.wo_b_s, layer.wo_b_in_s);
 
         layer.hc_attn_fn    = create_tensor(tn(LLM_TENSOR_HC_ATTN_FN,    "weight", i), {hc_dim, hc_mix_dim}, 0);
         layer.hc_attn_base  = create_tensor(tn(LLM_TENSOR_HC_ATTN_BASE,  "weight", i), {hc_mix_dim}, 0);
@@ -200,19 +223,37 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
             }
             layer.indexer_attn_k = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K, "weight", i), {n_embd_head, n_idx_embd}, 0);
             layer.indexer_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", i), {n_idx_embd}, 0);
+            create_exl3_sides(LLM_TENSOR_ATTN_COMPRESSOR_WKV,   i, layer.attn_comp_wkv,   layer.attn_comp_wkv_s,   layer.attn_comp_wkv_in_s);
+            create_exl3_sides(LLM_TENSOR_ATTN_COMPRESSOR_WGATE, i, layer.attn_comp_wgate, layer.attn_comp_wgate_s, layer.attn_comp_wgate_in_s);
+            create_exl3_sides(LLM_TENSOR_INDEXER_ATTN_K,        i, layer.indexer_attn_k,  layer.indexer_attn_k_s,  layer.indexer_attn_k_in_s);
         }
         if (hparams.dsv41_topk_src[i] == i) {
             layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {q_lora_rank, n_idx_head * n_idx_embd}, 0);
             layer.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", i), {n_embd, n_idx_head}, 0);
+            create_exl3_sides(LLM_TENSOR_INDEXER_ATTN_Q_B, i, layer.indexer_attn_q_b, layer.indexer_attn_q_b_s, layer.indexer_attn_q_b_in_s);
+            create_exl3_sides(LLM_TENSOR_INDEXER_PROJ,     i, layer.indexer_proj,     layer.indexer_proj_s,     layer.indexer_proj_in_s);
         }
 
         if (const int e = engram_index(i); e >= 0) {
             if (split_tables) {
                 layer.engram_embd = create_engram_table(tn(LLM_TENSOR_ENGRAM_EMBD, "weight", i),
                                                         (size_t) e*hparams.ple_n_heads, (size_t) (e + 1)*hparams.ple_n_heads);
+                // the checkpoint keeps its fp8 tables with one power-of-two scale per row block; gathered and applied in-graph
+                const std::string scale_name = tn(LLM_TENSOR_ENGRAM_EMBD, "scale", i).str();
+                ggml_type scale_type = GGML_TYPE_COUNT;
+                std::array<int64_t, GGML_MAX_DIMS> scale_ne{};
+                if (ml.get_tensor_info(scale_name.c_str(), scale_type, scale_ne)) {
+                    if (scale_ne[0] <= 0 || hparams.ple_head_dim % scale_ne[0] != 0) {
+                        throw std::runtime_error(format("%s has %" PRId64 " blocks per row, which does not divide the Engram head dim %u",
+                                                        scale_name.c_str(), scale_ne[0], hparams.ple_head_dim));
+                    }
+                    layer.engram_embd_s = create_tensor(tn(LLM_TENSOR_ENGRAM_EMBD, "scale", i),
+                                                        {scale_ne[0], layer.engram_embd->ne[1]}, TENSOR_READ_LAZY);
+                }
             }
             layer.engram_kv  = create_tensor(tn(LLM_TENSOR_ENGRAM_KV,   "weight", i), {(int64_t) hparams.ple_n_heads * hparams.ple_head_dim, n_embd * (hc_mult + 1)}, 0);
             layer.engram_gate = create_tensor(tn(LLM_TENSOR_ENGRAM_GATE, "weight", i), {n_embd, hc_mult}, 0);
+            create_exl3_sides(LLM_TENSOR_ENGRAM_KV, i, layer.engram_kv, layer.engram_kv_s, layer.engram_kv_in_s);
         }
 
         layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
@@ -290,6 +331,224 @@ void llama_model_deepseek41::engram_hash(int e, const llama_ubatch & ubatch, con
     }
 }
 
+void llama_model_deepseek41::engram_prefetch(const llama_ubatch & ubatch, const std::vector<llama_token> & prev,
+        std::vector<std::vector<int32_t>> & ids, bool async) const {
+    // hash all Engram layers first so a lazily read table gets one batched readahead before the first gather
+    ids.clear();
+    std::vector<int32_t> all;
+    const uint32_t n_layer = hparams.n_layer();
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (!hparams.is_ple(il)) {
+            continue;
+        }
+        ids.emplace_back();
+        engram_hash((int) ids.size() - 1, ubatch, prev, ids.back());
+        all.insert(all.end(), ids.back().begin(), ids.back().end());
+
+        const ggml_tensor * table = layers[il].engram_embd ? layers[il].engram_embd : per_layer_tok_embd;
+        uint32_t next = il + 1;
+        while (next < n_layer && !hparams.is_ple(next)) {
+            next++;
+        }
+        if (next < n_layer && (layers[next].engram_embd ? layers[next].engram_embd : per_layer_tok_embd) == table) {
+            continue;
+        }
+        for (const ggml_tensor * t : { table, (const ggml_tensor *) layers[il].engram_embd_s }) {
+            if (can_prefetch.count(t)) {
+                llama_prefetch_rows(t, all.data(), all.size(), async);
+            }
+        }
+        all.clear();
+    }
+}
+
+void llama_model_deepseek41::prefetch_tokens(const llama_ubatch & ubatch, const llama_memory_i * mem) const {
+    const auto * kv = dynamic_cast<const llama_kv_cache_dsv4 *>(mem);
+    if (!kv || hparams.ple_n_heads == 0) {
+        return;
+    }
+    const uint32_t n_prev = hparams.ple_ngram_size - 1;
+    std::vector<llama_token> prev;
+    kv->get_raw()->get_swa()->get_prev_tokens(ubatch, n_prev, prev);
+    // the cache does not hold the hinted tokens yet: take predecessors inside the hint from the hint itself
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        for (uint32_t j = 0; j < n_prev; ++j) {
+            const uint32_t d = n_prev - j;
+            if (d <= i) {
+                prev[i*n_prev + j] = ubatch.token[i - d];
+            }
+        }
+    }
+    std::vector<std::vector<int32_t>> ids;
+    engram_prefetch(ubatch, prev, ids, true);
+}
+
+// A worker thread reads and dequantizes the Engram rows while the graph runs, and each
+// Engram layer takes them through GGML_OP_HOST_FEED right where it needs them, instead of every gather running
+// in a CPU split at the start of the graph (the overlap follows Maya's eg_issue/eg_finish).
+// Ubatches up to DSV41_FEED_MAX_TOKENS use it; LLAMA_ENGRAM_FEED=0 disables it.
+static constexpr uint32_t DSV41_FEED_MAX_TOKENS = 16;
+static constexpr int      DSV41_FEED_SLOTS      = 4;
+
+struct dsv41_engram_feed {
+    dsv41_engram_feed(const llama_model_deepseek41 & model);
+    ~dsv41_engram_feed();
+
+    // queues the rows of one ubatch ([engram layer] row ids), returns the seq its feed ops read
+    int32_t push(std::vector<std::vector<int32_t>> ids);
+
+    std::vector<ggml_host_feed_ring *> feeds; // [engram layer], empty when the feed is unusable
+
+private:
+    void run();
+
+    const llama_model_deepseek41 & model;
+    std::vector<uint32_t> layers; // [engram layer] model layer
+    ggml_backend_buffer_ptr buf;
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<std::pair<int32_t, std::vector<std::vector<int32_t>>>> jobs;
+    int32_t seq  = 0;
+    bool    stop = false;
+    std::thread worker;
+};
+
+dsv41_engram_feed::dsv41_engram_feed(const llama_model_deepseek41 & model) : model(model) {
+    const auto & hp = model.hparams;
+    if (!dsv41_env_on("LLAMA_ENGRAM_FEED") || hp.ple_n_heads == 0 || model.devices.empty()) {
+        return;
+    }
+    ggml_backend_dev_t dev = model.devices[0].dev;
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+    if (!buft) {
+        return;
+    }
+    const auto readable = [](const ggml_tensor * t) {
+        return t->buffer && ggml_backend_buffer_is_host(t->buffer) && ggml_get_type_traits(t->type)->to_float;
+    };
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
+        if (!hp.is_ple(il)) {
+            continue;
+        }
+        const auto & layer = model.layers[il];
+        const ggml_tensor * table = layer.engram_embd ? layer.engram_embd : model.per_layer_tok_embd;
+        if (!readable(table) || (layer.engram_embd_s && !readable(layer.engram_embd_s))) {
+            return;
+        }
+        layers.push_back(il);
+    }
+
+    const int64_t ne0  = (int64_t) hp.ple_head_dim*hp.ple_n_heads;
+    const size_t  slot = (size_t) ne0*DSV41_FEED_MAX_TOKENS*sizeof(float);
+    const size_t  size = ggml_host_feed_size(slot, DSV41_FEED_SLOTS);
+    ggml_backend_buffer_ptr host { ggml_backend_buft_alloc_buffer(buft, size*layers.size()) };
+    if (layers.empty() || !host || !ggml_backend_buffer_is_host(host.get())) {
+        return;
+    }
+    char * base = (char *) ggml_backend_buffer_get_base(host.get());
+    std::vector<ggml_host_feed_ring *> rings;
+    for (size_t e = 0; e < layers.size(); ++e) {
+        rings.push_back(ggml_host_feed_init(base + e*size, slot, DSV41_FEED_SLOTS));
+    }
+    {
+        // the feed op must run on the device, or the graph would split around it; the device checks that it can
+        // map the ring (a host buffer type may fall back to unpinned memory)
+        ggml_init_params params = { ggml_tensor_overhead()*2, nullptr, true };
+        ggml_context_ptr ctx { ggml_init(params) };
+        ggml_tensor * op = ggml_host_feed(ctx.get(), rings[0], ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1), ne0, 1);
+        if (!ggml_backend_dev_supports_op(dev, op)) {
+            return;
+        }
+    }
+    buf   = std::move(host);
+    feeds = std::move(rings);
+    LLAMA_LOG_INFO("%s: Engram rows of ubatches up to %u tokens are read on a host thread (%.1f MiB %s)\n",
+            __func__, DSV41_FEED_MAX_TOKENS, size*layers.size()/1048576.0, ggml_backend_buft_name(buft));
+    worker = std::thread([this] { run(); });
+}
+
+dsv41_engram_feed::~dsv41_engram_feed() {
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        stop = true;
+    }
+    cv.notify_one();
+    if (worker.joinable()) {
+        worker.join();
+    }
+}
+
+int32_t dsv41_engram_feed::push(std::vector<std::vector<int32_t>> ids) {
+    GGML_ASSERT(ids.size() == feeds.size());
+    int32_t s;
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        s = ++seq;
+        jobs.emplace_back(s, std::move(ids));
+    }
+    cv.notify_one();
+    return s;
+}
+
+void dsv41_engram_feed::run() {
+    std::vector<float> scale;
+    for (;;) {
+        std::pair<int32_t, std::vector<std::vector<int32_t>>> job;
+        {
+            std::unique_lock<std::mutex> lock(mtx);
+            cv.wait(lock, [this] { return stop || !jobs.empty(); });
+            if (stop) {
+                return;
+            }
+            job = std::move(jobs.front());
+            jobs.pop_front();
+        }
+        // in layer order, so the first Engram layer is fed first; same values as get_rows (+ the scale mul)
+        for (size_t e = 0; e < layers.size(); ++e) {
+            const auto & layer = model.layers[layers[e]];
+            const ggml_tensor * table = layer.engram_embd ? layer.engram_embd : model.per_layer_tok_embd;
+            const ggml_tensor * s     = layer.engram_embd_s;
+            const std::vector<int32_t> & ids = job.second[e];
+            for (const ggml_tensor * t : { table, s }) {
+                if (t && model.can_prefetch.count(t)) {
+                    llama_prefetch_rows(t, ids.data(), ids.size());
+                }
+            }
+            const int64_t n = table->ne[0];
+            const auto to_float = ggml_get_type_traits(table->type)->to_float;
+            float * out = (float *) ggml_host_feed_acquire(feeds[e], job.first);
+            for (size_t i = 0; i < ids.size(); ++i) {
+                float * row = out + i*n;
+                to_float((const char *) table->data + (size_t) ids[i]*table->nb[1], row, n);
+                if (s) {
+                    const int64_t nb = s->ne[0];
+                    scale.resize(nb);
+                    ggml_get_type_traits(s->type)->to_float((const char *) s->data + (size_t) ids[i]*s->nb[1], scale.data(), nb);
+                    for (int64_t j = 0; j < n; ++j) {
+                        row[j] *= scale[j/(n/nb)];
+                    }
+                }
+            }
+            ggml_host_feed_publish(feeds[e], job.first);
+        }
+    }
+}
+
+// the context's feed, or nullptr when it is unusable or the ubatch is too large
+static dsv41_engram_feed * dsv41_feed_of(const llama_model_deepseek41 & model, const llama_kv_cache_dsv4_context * mctx,
+        const llama_ubatch & ubatch) {
+    if (!ubatch.token || model.hparams.ple_n_heads == 0 || ubatch.n_tokens > DSV41_FEED_MAX_TOKENS || !mctx->get_kv()) {
+        return nullptr;
+    }
+    std::shared_ptr<void> & state = mctx->get_kv()->get_graph_state();
+    if (!state) {
+        state = std::make_shared<dsv41_engram_feed>(model);
+    }
+    auto * feed = static_cast<dsv41_engram_feed *>(state.get());
+    return feed->feeds.empty() ? nullptr : feed;
+}
+
 // cand_pin: +1e30 on the block with the newest compressed row of each query, so a partly filled block is always kept; the reference uses +inf, but a finite pin keeps fully masked blocks at -inf instead of NaN
 class llm_graph_input_dsv41 : public llm_graph_input_i {
 public:
@@ -300,8 +559,9 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::vector<ggml_tensor *> engram_ids;
-    std::vector<ggml_tensor *> engram_tables; // the table each engram_ids gathers from
     ggml_tensor * engram_keep = nullptr;    // 0 for embedding (image) tokens; only in mixed ubatches
+    ggml_tensor * feed_seq = nullptr;       // seq of the Engram host feed (replaces engram_ids)
+    dsv41_engram_feed * feed = nullptr;
     ggml_tensor * cand_pin = nullptr;
     bool cand_csa = false;
 
@@ -319,25 +579,25 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
         // a token shared by several sequences has the same history in each, so its first sequence resolves it
         std::vector<llama_token> prev;
         mctx->get_raw()->get_prev_tokens(*ubatch, model.hparams.ple_ngram_size - 1, prev);
-        // hash all Engram layers first so a lazily read table gets one batched readahead before the first gather
-        std::vector<std::vector<int32_t>> ids(engram_ids.size());
-        std::vector<int32_t> all;
-        for (size_t e = 0; e < engram_ids.size(); ++e) {
-            model.engram_hash((int) e, *ubatch, prev, ids[e]);
-            all.insert(all.end(), ids[e].begin(), ids[e].end());
-            if (e + 1 < engram_ids.size() && engram_tables[e + 1] == engram_tables[e]) {
-                continue;
-            }
-            if (model.can_prefetch.count(engram_tables[e])) {
-                llama_prefetch_rows(engram_tables[e], all.data(), all.size());
-            }
-            all.clear();
-        }
+        std::vector<std::vector<int32_t>> ids;
+        model.engram_prefetch(*ubatch, prev, ids, false);
+        GGML_ASSERT(ids.size() == engram_ids.size());
         for (size_t e = 0; e < engram_ids.size(); ++e) {
             if (engram_ids[e]->buffer) {
                 ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
             }
         }
+    }
+
+    if (feed_seq && feed_seq->buffer) {
+        std::vector<llama_token> prev;
+        mctx->get_raw()->get_prev_tokens(*ubatch, model.hparams.ple_ngram_size - 1, prev);
+        std::vector<std::vector<int32_t>> ids(feed->feeds.size());
+        for (size_t e = 0; e < ids.size(); ++e) {
+            model.engram_hash((int) e, *ubatch, prev, ids[e]);
+        }
+        const int32_t seq = feed->push(std::move(ids));
+        ggml_backend_tensor_set(feed_seq, &seq, 0, sizeof(seq));
     }
 
     // embedding (image) tokens are hashed DEAD and get no Engram contribution (gate 0)
@@ -374,7 +634,8 @@ bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
     for (auto * t : engram_ids) {
         res &= t->ne[0] == (int64_t) model.hparams.ple_n_heads*params.ubatch.n_tokens;
     }
-    res &= (engram_keep != nullptr) == (!engram_ids.empty() && params.ubatch.embd != nullptr);
+    res &= (feed_seq != nullptr) == (dsv41_feed_of(model, mctx, params.ubatch) != nullptr);
+    res &= (engram_keep != nullptr) == ((!engram_ids.empty() || feed_seq) && params.ubatch.embd != nullptr);
     if (engram_keep) {
         res &= engram_keep->ne[2] == (int64_t) params.ubatch.n_tokens;
     }
@@ -399,7 +660,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_engram(
 
     GGML_ASSERT(rows->ne[0] == (int64_t) (hparams.ple_head_dim*hparams.ple_n_heads) && rows->ne[1] == nt);
 
-    ggml_tensor * kv = build_lora_mm(layer.engram_kv, rows);
+    ggml_tensor * kv = build_lora_mm(layer.engram_kv, rows, layer.engram_kv_s, layer.engram_kv_in_s);
     cb(kv, "engram_kv", il);
 
     ggml_tensor * key   = ggml_cont(ctx0, ggml_view_3d(ctx0, kv, n_embd, hc, nt, ggml_row_size(kv->type, n_embd), kv->nb[1], 0));
@@ -460,14 +721,14 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         return ggml_rope_set_offset(t, n_nope);
     };
 
-    ggml_tensor * qr = build_norm(build_lora_mm(layer.wq_a, cur), layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * qr = build_norm(build_lora_mm(layer.wq_a, cur, layer.wq_a_s, layer.wq_a_in_s), layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
     cb(qr, "qr_norm", il);
 
-    ggml_tensor * q = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq_b, qr), n_embd_head, n_head, nt);
+    ggml_tensor * q = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq_b, qr, layer.wq_b_s, layer.wq_b_in_s), n_embd_head, n_head, nt);
     q = rope(q, inp_pos, n_embd_head_nope);
     cb(q, "q", il);
 
-    ggml_tensor * kv = build_norm(build_lora_mm(layer.wkv, cur), layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * kv = build_norm(build_lora_mm(layer.wkv, cur, layer.wkv_s, layer.wkv_in_s), layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
     kv = rope(ggml_reshape_3d(ctx0, kv, n_embd_head, 1, nt), inp_pos, n_embd_head_nope);
     cb(kv, "kv", il);
 
@@ -481,8 +742,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         GGML_ASSERT(hparams.dsv41_kv_src[il] >= 0 && (int64_t) comp_state->get_ratio() == ratio);
 
         if (hparams.dsv41_kv_src[il] == il && ci.state_pos) {
-            ggml_tensor * state_kv    = build_lora_mm(layer.attn_comp_wkv, cur);
-            ggml_tensor * state_score = ratio > 1 ? build_lora_mm(layer.attn_comp_wgate, cur) : ggml_fill(ctx0, state_kv, 0.0f);
+            ggml_tensor * state_kv    = build_lora_mm(layer.attn_comp_wkv, cur, layer.attn_comp_wkv_s, layer.attn_comp_wkv_in_s);
+            ggml_tensor * state_score = ratio > 1 ? build_lora_mm(layer.attn_comp_wgate, cur, layer.attn_comp_wgate_s, layer.attn_comp_wgate_in_s) : ggml_fill(ctx0, state_kv, 0.0f);
 
             ggml_tensor * restored_kv    = comp_state->get_kv_all(ctx0, il);
             ggml_tensor * restored_score = comp_state->get_score_all(ctx0, il);
@@ -510,7 +771,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 cb(comp, "comp_latent", il);
 
                 // index K from the RoPE-free latent; a latent stands for the first token of its group
-                ggml_tensor * ik = build_norm(build_lora_mm(layer.indexer_attn_k, comp), layer.indexer_k_norm, nullptr, LLM_NORM_RMS, il);
+                // EXL3 projections take one input plane, so project the [n_embd_head, 1, n_blocks] latents as a matrix
+                ggml_tensor * ik = build_lora_mm(layer.indexer_attn_k, ggml_reshape_2d(ctx0, comp, n_embd_head, n_blocks), layer.indexer_attn_k_s, layer.indexer_attn_k_in_s);
+                ik = build_norm(ggml_reshape_3d(ctx0, ik, n_idx_embd, 1, n_blocks), layer.indexer_k_norm, nullptr, LLM_NORM_RMS, il);
                 ik = rope(ik, ci.state_write_pos, n_idx_embd - n_embd_head_rope);
                 comp = rope(comp, ci.state_write_pos, n_embd_head_nope);
 
@@ -558,11 +821,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 ik = ggml_cont(ctx0, ik);
             }
 
-            ggml_tensor * iq = ggml_reshape_3d(ctx0, build_lora_mm(layer.indexer_attn_q_b, qr), n_idx_embd, n_idx_head, nt);
+            ggml_tensor * iq = ggml_reshape_3d(ctx0, build_lora_mm(layer.indexer_attn_q_b, qr, layer.indexer_attn_q_b_s, layer.indexer_attn_q_b_in_s), n_idx_embd, n_idx_head, nt);
             iq = rope(iq, inp_pos, n_idx_embd - n_embd_head_rope);
             iq = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nt/n_stream, n_stream, iq->nb[1], iq->nb[2], iq->nb[2]*(nt/n_stream), 0);
 
-            ggml_tensor * iw = ggml_scale(ctx0, build_lora_mm(layer.indexer_proj, cur), 1.0f/sqrtf(float(n_idx_embd*n_idx_head)));
+            ggml_tensor * iw = ggml_scale(ctx0, build_lora_mm(layer.indexer_proj, cur, layer.indexer_proj_s, layer.indexer_proj_in_s), 1.0f/sqrtf(float(n_idx_embd*n_idx_head)));
             iw = ggml_view_4d(ctx0, iw, iw->ne[0], nt/n_stream, 1, n_stream, iw->nb[1], iw->nb[1]*(nt/n_stream), iw->nb[1]*(nt/n_stream), 0);
 
             // chunk queries so the [n_ih, tokens, n_comp] scores stay near 2^26 elements (at most 64 chunks); the fused indexer runs as one chunk
@@ -773,11 +1036,15 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
     cb(out, "attn_derope", il);
 
     out = ggml_permute(ctx0, ggml_reshape_3d(ctx0, out, n_head/n_groups*n_embd_head, n_groups, nt), 0, 2, 1, 3);
-    ggml_tensor * oa = ggml_mul_mat(ctx0, layer.wo_a, out);
+    if (ggml_type_is_exl3(layer.wo_a->type)) {
+        // the EXL3 batched matmul needs contiguous activation planes
+        out = ggml_cont(ctx0, out);
+    }
+    ggml_tensor * oa = build_lora_mm(layer.wo_a, out, layer.wo_a_s, layer.wo_a_in_s);
     cb(oa, "attn_wo_a", il);
     oa = ggml_cont_2d(ctx0, ggml_permute(ctx0, oa, 0, 2, 1, 3), o_lora_rank*n_groups, nt);
 
-    out = build_lora_mm(layer.wo_b, oa);
+    out = build_lora_mm(layer.wo_b, oa, layer.wo_b_s, layer.wo_b_in_s);
     cb(out, "attn_out", il);
 
     return out;
@@ -805,7 +1072,16 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
     // embedding input has no token ids: it skips Engram, like the reference's masked (image) positions
     // the gathers go right after the token embeddings, so they share the first graph split (the table stays on the host)
     std::vector<ggml_tensor *> engram_rows;
-    for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < n_layer; ++il) {
+    dsv41_engram_feed * feed = dsv41_feed_of(model, inp_dsv4->mctx, ubatch);
+    ggml_tensor * feed_seq = nullptr;
+    if (feed) {
+        feed_seq = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+        ggml_set_name(feed_seq, "engram_feed_seq");
+        ggml_set_input(feed_seq);
+        inp41->feed_seq = feed_seq;
+        inp41->feed     = feed;
+    }
+    for (int il = 0; !feed && ubatch.token && hparams.ple_n_heads > 0 && il < n_layer; ++il) {
         if (!hparams.is_ple(il)) {
             continue;
         }
@@ -814,9 +1090,14 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
         ggml_set_input(ids);
         ggml_tensor * table = model.layers[il].engram_embd ? model.layers[il].engram_embd : model.per_layer_tok_embd;
         inp41->engram_ids.push_back(ids);
-        inp41->engram_tables.push_back(table);
 
         ggml_tensor * rows = ggml_get_rows(ctx0, table, ids);
+        if (ggml_tensor * scale = model.layers[il].engram_embd_s) {
+            const int64_t nb = scale->ne[0];
+            ggml_tensor * s = ggml_get_rows(ctx0, scale, ids);
+            rows = ggml_mul(ctx0, ggml_reshape_3d(ctx0, rows, hparams.ple_head_dim/nb, nb, rows->ne[1]),
+                                  ggml_reshape_3d(ctx0, s, 1, nb, s->ne[1]));
+        }
         rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
         cb(rows, "engram_rows", il);
         ggml_build_forward_expand(gf, rows);
@@ -854,7 +1135,13 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
         const auto & layer = model.layers[il];
 
         const int e = model.engram_index(il);
-        if (e >= 0 && !engram_rows.empty()) {
+        if (e >= 0 && feed) {
+            // created here, not with the gathers above, so the feed op waits only when this layer runs
+            ggml_tensor * rows = ggml_host_feed(ctx0, feed->feeds[e], feed_seq, (int64_t) hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
+            cb(rows, "engram_rows", il);
+            inpL = build_engram(model, inpL, rows, engram_keep, il);
+            cb(inpL, "engram_out", il);
+        } else if (e >= 0 && !engram_rows.empty()) {
             inpL = build_engram(model, inpL, engram_rows[e], engram_keep, il);
             cb(inpL, "engram_out", il);
         }
@@ -919,14 +1206,17 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
                 LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
                 hparams.expert_weights_scale,
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
-                il, logits);
+                il, logits, nullptr,
+                layer.ffn_up_exps_s, layer.ffn_gate_exps_s, layer.ffn_down_exps_s, nullptr,
+                layer.ffn_up_exps_in_s, layer.ffn_gate_exps_in_s, layer.ffn_down_exps_in_s);
         cb(moe_out, "ffn_moe_out", il);
 
         ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, nullptr, nullptr,
-                layer.ffn_gate_shexp, nullptr, nullptr,
-                layer.ffn_down_shexp, nullptr, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+                layer.ffn_up_shexp, nullptr, layer.ffn_up_shexp_s,
+                layer.ffn_gate_shexp, nullptr, layer.ffn_gate_shexp_s,
+                layer.ffn_down_shexp, nullptr, layer.ffn_down_shexp_s,
+                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il,
+                layer.ffn_up_shexp_in_s, layer.ffn_gate_shexp_in_s, layer.ffn_down_shexp_in_s);
         cb(ffn_shexp, "ffn_shexp", il);
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
@@ -949,7 +1239,7 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = ggml_mul_mat(ctx0, model.output, cur);
+    cur = build_lora_mm(model.output, cur, model.output_s, model.output_in_s);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 

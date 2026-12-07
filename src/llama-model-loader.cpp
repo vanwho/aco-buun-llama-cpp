@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "llama-ext.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -255,6 +256,14 @@ static llama_available_memory llama_system_memory_available() {
 #else
     return {};
 #endif
+}
+
+bool llama_host_memory_available(uint64_t * bytes) {
+    const llama_available_memory available = llama_system_memory_available();
+    if (available.known) {
+        *bytes = available.bytes;
+    }
+    return available.known;
 }
 
 static std::string deepseek4_dspark_tensor_name(const char * name) {
@@ -1658,8 +1667,7 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
         return false;
     }
 
-    // do not lazy-read small tensors, it has significant overhead and is not worth it
-    constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
+    // do not lazy-read tensors below the auto threshold, it splits graphs and adds host sync overhead
     if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
         return false;
     }

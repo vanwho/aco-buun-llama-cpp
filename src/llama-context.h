@@ -578,6 +578,8 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    bool    copy_raw_logits_ith(int32_t i, float * dst);
+    void    set_preserve_raw_logits(bool enabled) { preserve_raw_logits = enabled; }
 
     int32_t * get_logits_argmax();
     const int32_t * get_logits_argmax_ith(int32_t i); // the row's K candidate ids
@@ -647,6 +649,7 @@ struct llama_context {
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_nextn_layer_offset(int32_t offset);
     bool set_mtp_draft_chain(bool enable);
+    void set_mtp_draft_chain_prob(bool need_prob);
     void mtp_draft_chain_seed(llama_token token, const float * h);
     void mtp_draft_chain_record(int32_t i);
     const llama_token * mtp_draft_chain_tokens(const float ** probs);
@@ -755,6 +758,7 @@ struct llama_context {
     //
 
     llama_perf_context_data perf_get_data() const;
+    int64_t perf_get_graph_builds() const { return n_graph_builds; }
     void perf_reset();
 
     llama_memory_breakdown memory_breakdown() const;
@@ -962,6 +966,9 @@ private:
     // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;
 
+    // tracks whether scheduled async compute/transfers have already been synchronized
+    bool is_synchronized = true;
+
     uint32_t n_input_tensors = 0; // number of tensors marked as input during the last graph reserve
     uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
 
@@ -976,6 +983,10 @@ private:
 
     ggml_backend_sched_ptr sched;
     size_t sched_max_nodes = 0;
+    // prompts of up to moe_cache_prompt_tokens on host EXL3 experts decode in
+    // ubatches of moe_cache_prompt_ubatch (0 = no split)
+    uint32_t moe_cache_prompt_ubatch = 0;
+    uint32_t moe_cache_prompt_tokens = 0;
 
     bool sched_need_reserve = true;
     bool sched_need_sampler_reserve = false;
@@ -1095,6 +1106,27 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+    mutable int64_t n_graph_builds = 0; // monotonic lifetime count of host compute graph builds
+
+    // EXP: LLAMA_DECODE_TRACE=N logs this context's host time per decode phase,
+    // averaged over N single-ubatch decodes (see decode())
+    enum { DTR_GAP, DTR_SYNC, DTR_PREP, DTR_MEM, DTR_INIT, DTR_APPLY, DTR_REUSE, DTR_BUILD,
+           DTR_INPUT, DTR_PREFETCH, DTR_COMPUTE, DTR_OUT, DTR_TAIL,
+           DTR_ROWS, DTR_COLD, DTR_SEEN, // LLAMA_PREFETCH_STATS row counts, not times
+           DTR_COUNT };
+    int     dtr_every = 0;
+    int     dtr_n     = 0;
+    int     dtr_ubatches = 0;
+    int     dtr_builds   = 0;
+    int64_t dtr_tokens   = 0;
+    int64_t dtr_t = 0;
+    int64_t dtr_cur[DTR_COUNT] = {};
+    int64_t dtr_win[DTR_COUNT] = {};
+    std::vector<std::pair<const char *, int64_t>> dtr_inputs_cur;
+    std::vector<std::pair<const char *, int64_t>> dtr_inputs_win;
+    void dtr_mark(int phase);
+    void dtr_begin();
+    void dtr_end(uint32_t n_tokens);
 
 public:
     // --- fork: DFlash / tree speculative decoding ---
@@ -1113,6 +1145,7 @@ public:
     void set_dflash_sample_temp(float temp);
     void set_dflash_topk(int k);
     void set_dflash_block_size(int n);
+    void set_dflash_n_emit(int n);
     void set_dflash_argmax(bool enable);
     void set_dflash_target_argmax(int32_t k);
     void set_dflash_target_mmq_batch(int32_t n_tokens);
@@ -1128,6 +1161,11 @@ public:
     ggml_tensor * dflash_draft_stage_init(llama_context * ctx_dft, const int32_t * layer_ids, int32_t n_layers, int64_t n_embd_enc, int32_t n_carry_rows);
     // rows staged by the last decode (0 = host fallback was used)
     int32_t dflash_draft_stage_valid_n() const { return dflash_stage_valid_n; }
+
+    // MTP device-resident hidden-state staging (target -> draft GPU D2D on long prefills)
+    bool    mtp_h_stage_init(llama_context * ctx_dft);
+    int32_t mtp_h_stage_valid_n() const { return mtp_h_stage_valid_rows; }
+    bool    set_mtp_h_feed(llama_context * src_ctx, const llama_mtp_h_override * overrides, int32_t n_overrides);
     // staged injection (this ctx = drafter): bind the target's stage + set rows
     void set_dflash_inject_stage(ggml_tensor * stage);
     void set_dflash_inject_rows(const int32_t * rows, int32_t n);
@@ -1135,10 +1173,11 @@ public:
     // the stage so they survive the next target decode (D2D; the caller must fence
     // this ctx's capture decode first — process() syncs before its per-seq loop)
     ggml_tensor * dflash_draft_stage_carry_tensor() const { return dflash_stage_carry; }
-    bool dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, int32_t dst_row0);
+    bool dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, int32_t dst_row0, llama_context * ctx_dft = nullptr);
     // (this ctx = drafter): arm/disarm the fused decode for the next graph build
     void set_dflash_oneg_inject(ggml_tensor * carry, int32_t n_inject);
     void set_dflash_n_slots(int n);
+    void dspark_f_rnn_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
 
     void dflash_reset_hidden_capture();
     void dflash_ensure_recurrent_setup();
@@ -1199,6 +1238,21 @@ public:
     // implement the extended ids + log-probs layout; the CPU kernel does not)
     bool logits_argmax_gpu = false;
 
+    // On-demand raw logits readback for VBR exact-frontier capture when host logits
+    // transfer was skipped by GPU target-argmax or backend sampling.
+    // raw_logits_host_row_valid tracks host logits.data validity per logical output
+    // row (swapped alongside logits.data in output_reorder()).
+    // When preserve_raw_logits is enabled, multi-ubatch decodes enqueue a
+    // backend-ordered async D2H copy of prior ubatches' device-only raw logits
+    // before tape invalidation or graph reuse.
+    bool                 preserve_raw_logits   = false;
+    std::vector<uint8_t> raw_logits_host_row_valid;
+    ggml_tensor        * raw_logits_tensor     = nullptr;
+    ggml_backend_t       raw_logits_backend    = nullptr;
+    int64_t              raw_logits_row_base   = 0;
+    int64_t              raw_logits_n_outputs  = 0;
+    std::vector<int32_t> raw_logits_dev_row;
+
     std::vector<int32_t> dflash_candidate_ids_buf;
     std::vector<float>   dflash_q_rows_buf;
     int32_t dflash_proposal_top_k   = 0;
@@ -1212,9 +1266,18 @@ public:
     ggml_context_ptr           dflash_stage_ctx;
     ggml_backend_buffer_ptr    dflash_stage_buf;
     int32_t                    dflash_stage_valid_n = 0;
+    // the stage as the drafter sees it: the stage itself, or under tensor split its
+    // replica on the drafter's device
+    ggml_tensor *              dflash_stage_dft     = nullptr;
 
-    // phase-C carry: deferred-inject row storage
+    // phase-C carry: deferred-inject row storage (drafter-side, like dflash_stage_dft)
     ggml_tensor *              dflash_stage_carry   = nullptr;
+    ggml_backend_t             dflash_stage_writer  = nullptr; // simple backend writing dflash_stage_dft (incl. meta replica)
+    ggml_backend_event_t       dflash_carry_event   = nullptr;
+
+    // Inkling-2 DSpark persistent per-sequence f_rnn state (drafter ctx)
+    ggml_context_ptr           dspark_f_rnn_ctx;
+    ggml_backend_buffer_ptr    dspark_f_rnn_buf;
 
     // greedy MTP draft chain stages + pinned token history
     ggml_context_ptr           mtp_chain_ctx;
@@ -1226,7 +1289,29 @@ public:
     ggml_tensor *              mtp_chain_p       = nullptr;
     ggml_tensor *              mtp_chain_e       = nullptr;
     ggml_tensor *              mtp_chain_embd    = nullptr;
+    bool                       mtp_chain_need_prob = true;
     static constexpr int32_t   mtp_chain_hist_max = 64; // history: tokens, then as many probs
+
+    // MTP device-resident t_h_nextn staging (target ctx) + device-resident D2D feed (draft ctx)
+    ggml_context_ptr           mtp_h_stage_ctx;
+    ggml_backend_buffer_ptr    mtp_h_stage_buf;
+    ggml_tensor *              mtp_h_stage             = nullptr; // F32 [n_embd_out, n_batch]
+    ggml_backend_t             mtp_h_stage_backend     = nullptr;
+    int32_t                    mtp_h_stage_valid_rows  = 0;
+    bool                       mtp_h_stage_host_synced = true;
+    void                       ensure_embd_nextn_host(int32_t n_rows_override = -1);
+
+    ggml_context_ptr           mtp_h_feed_ctx;
+    ggml_backend_buffer_ptr    mtp_h_feed_buf_owner;
+    ggml_tensor *              mtp_h_feed_buf          = nullptr; // F32 [n_embd_out, n_ubatch] on CUDA
+    ggml_backend_t             mtp_h_feed_backend      = nullptr;
+    ggml_backend_event_t       mtp_h_feed_done_event   = nullptr;
+    bool                       ensure_mtp_h_feed_buf(ggml_backend_dev_t dev);
+
+    struct mtp_h_feed_state {
+        llama_context *                   src_ctx = nullptr;
+        std::vector<llama_mtp_h_override> overrides;
+    } mtp_h_feed;
 
     std::vector<std::vector<dflash_layer_hidden_buf>> layer_hiddens;
     std::unique_ptr<dflash_capture_data> dflash_capture;

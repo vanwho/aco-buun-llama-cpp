@@ -2610,7 +2610,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                         if (!needs_fixup && !is_fixup) {
                             const float KQ_rowsum_j = meta_j[1];
                             if (KQ_rowsum_j == 0.0f) {
-                                dstk_val = make_float2(0.0f, 0.0f);
+                                dstk_val.x = 0.0f;
+                                dstk_val.y = 0.0f;
                             } else {
                                 dstk_val.x /= KQ_rowsum_j;
                                 dstk_val.y /= KQ_rowsum_j;
@@ -2677,7 +2678,9 @@ static __global__ void flash_attn_ext_f16(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+                            const int32_t nb31, const int32_t nb32, const int64_t nb33,
+        const fattn_bias_indexed bias) {
+    GGML_UNUSED(bias);
     ggml_cuda_pdl_sync(); // TODO optimize placement
 #if defined(FLASH_ATTN_AVAILABLE) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE))
     const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
@@ -2789,7 +2792,7 @@ static __global__ void flash_attn_ext_f16(
         const float2 * Q_f2   = (const float2 *) (Q + nb03*sequence + nb02*zt_Q);
         const half2  * K_h2   = (const half2  *) (K + nb13*sequence + nb12*z_KV);
         const half   * mask_h = ncols2 == 1 && !mask ? nullptr :
-            (const half *) (mask + nb33*(sequence % ne33));
+            (const half *) (mask + nb33*(sequence % ne33) + nb32*(zt_Q % ne32));
         float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
         const half2 * V_h2 = V_is_K_view ? K_h2 : (const half2 *) (V + nb23*sequence + nb22*z_KV);
@@ -2838,7 +2841,7 @@ static __global__ void flash_attn_ext_f16(
     const float2 * Q_f2   = (const float2 *) (Q + nb03*sequence + nb02*zt_Q);
     const half2  * K_h2   = (const half2  *) (K + nb13*sequence + nb12*z_KV);
     const half   * mask_h = ncols2 == 1 && !mask ? nullptr :
-        (const half *) (mask + nb33*(sequence % ne33));
+        (const half *) (mask + nb33*(sequence % ne33) + nb32*(zt_Q % ne32));
     float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
     const half2 * V_h2 = V_is_K_view ? K_h2 : (const half2 *) (V + nb23*sequence + nb22*z_KV);
@@ -2918,11 +2921,6 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     constexpr bool sparse_eligible = V_is_K_view && DKQ == 512 && ncols1 == 8 && ncols2 == 8;
     const bool sparse_mask = sparse_eligible && ggml_flash_attn_ext_get_sparse_mask(KQV);
 
-#if defined(GGML_USE_HIP)
-    using fattn_kernel_ptr_t = const void*;
-#else
-    using fattn_kernel_ptr_t = fattn_kernel_t;
-#endif // defined(GGML_USE_HIP)
     fattn_kernel_t fattn_kernel;
     bool use_sparse = false;
     if (logit_softcap == 0.0f) {
@@ -2948,7 +2946,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
         const int variant = use_sparse ? 2 : int(sparse_mask);
         static bool shared_memory_limit_raised[3][GGML_CUDA_MAX_DEVICES] = {};
         if (!shared_memory_limit_raised[variant][id]) {
-            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+            ggml_cuda_set_max_dynamic_smem(fattn_kernel, nbytes_shared_total);
             shared_memory_limit_raised[variant][id] = true;
         }
 #endif // !defined(GGML_USE_MUSA)
@@ -2965,7 +2963,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 #if !defined(GGML_USE_MUSA)
         static bool shared_memory_limit_raised[2][GGML_CUDA_MAX_DEVICES] = {};
         if (!shared_memory_limit_raised[sparse_mask][id]) {
-            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+            ggml_cuda_set_max_dynamic_smem(fattn_kernel, nbytes_shared_total);
             shared_memory_limit_raised[sparse_mask][id] = true;
         }
 #endif // !defined(GGML_USE_MUSA)
@@ -2982,8 +2980,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 #if !defined(GGML_USE_MUSA)
         static bool ordered_shared_raised[GGML_CUDA_MAX_DEVICES] = {};
         if (!ordered_shared_raised[id]) {
-            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel),
-                cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+            ggml_cuda_set_max_dynamic_smem(fattn_kernel, nbytes_shared_total);
             ordered_shared_raised[id] = true;
         }
 #endif

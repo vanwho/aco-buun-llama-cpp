@@ -9,6 +9,7 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -623,6 +624,12 @@ struct llama_layer {
     struct ggml_tensor * engram_kv   = nullptr;
     struct ggml_tensor * engram_gate = nullptr; // q_weight*k_weight folded
     struct ggml_tensor * engram_embd = nullptr; // this layer's n-gram table, when the tables are stored per layer
+    struct ggml_tensor * engram_embd_s = nullptr; // per-row block scales of an fp8 engram_embd (checkpoint layout)
+    // EXL3 scale/sign companions
+    struct ggml_tensor * engram_kv_s         = nullptr;
+    struct ggml_tensor * engram_kv_in_s      = nullptr;
+    struct ggml_tensor * indexer_attn_k_s    = nullptr;
+    struct ggml_tensor * indexer_attn_k_in_s = nullptr;
 
     // MSA
     struct ggml_tensor * index_q_proj = nullptr;
@@ -636,19 +643,27 @@ struct llama_layer {
 
     struct ggml_tensor * hc_attn_norm   = nullptr;
     struct ggml_tensor * hc_attn_down   = nullptr;
+    struct ggml_tensor * hc_attn_down_s = nullptr;
     struct ggml_tensor * hc_attn_up     = nullptr;
+    struct ggml_tensor * hc_attn_up_s   = nullptr;
     struct ggml_tensor * hc_attn_inject = nullptr;
+    struct ggml_tensor * hc_attn_inject_s = nullptr;
     struct ggml_tensor * hc_ffn_norm    = nullptr;
     struct ggml_tensor * hc_ffn_down    = nullptr;
+    struct ggml_tensor * hc_ffn_down_s  = nullptr;
     struct ggml_tensor * hc_ffn_up      = nullptr;
+    struct ggml_tensor * hc_ffn_up_s    = nullptr;
     struct ggml_tensor * hc_ffn_inject  = nullptr;
+    struct ggml_tensor * hc_ffn_inject_s = nullptr;
     struct ggml_tensor * hc_attn_down_inject = nullptr; // [hc_attn_down | hc_attn_inject] in one weight
     struct ggml_tensor * hc_ffn_down_inject  = nullptr; // [hc_ffn_down | hc_ffn_inject] in one weight
     struct ggml_tensor * wqkv_z              = nullptr; // [wqkv | wqkv_gate] in one weight
     struct ggml_tensor * ssm_beta_alpha_cat  = nullptr; // [ssm_beta | ssm_alpha] in one weight, unlike the grouped ssm_beta_alpha
 
     struct ggml_tensor * ple_key        = nullptr;
+    struct ggml_tensor * ple_key_s      = nullptr;
     struct ggml_tensor * ple_value      = nullptr;
+    struct ggml_tensor * ple_value_s    = nullptr;
     struct ggml_tensor * ple_norm_key   = nullptr;
     struct ggml_tensor * ple_norm_query = nullptr;
     struct ggml_tensor * ple_norm_conv  = nullptr;
@@ -656,6 +671,32 @@ struct llama_layer {
 
     // gemma4 layer output scale, reused for talkie embedding skip scale
     struct ggml_tensor * out_scale = nullptr;
+
+    // inkling2
+    struct ggml_tensor * attn_rel         = nullptr;
+    struct ggml_tensor * attn_rel_s       = nullptr;
+    struct ggml_tensor * attn_rel_in_s    = nullptr;
+    struct ggml_tensor * attn_rel_bias    = nullptr;
+    struct ggml_tensor * attn_q_clip      = nullptr;
+    struct ggml_tensor * attn_rel_clip    = nullptr;
+    struct ggml_tensor * attn_sink_proj   = nullptr;
+    struct ggml_tensor * attn_q_inp_norm  = nullptr;
+    struct ggml_tensor * attn_k_inp_norm  = nullptr;
+    struct ggml_tensor * attn_v_inp_norm  = nullptr;
+    struct ggml_tensor * attn_k_conv      = nullptr;
+    struct ggml_tensor * attn_v_conv      = nullptr;
+    struct ggml_tensor * attn_k_conv_proj = nullptr;
+    struct ggml_tensor * attn_v_conv_proj = nullptr;
+    struct ggml_tensor * attn_post_conv   = nullptr;
+    struct ggml_tensor * attn_res_query   = nullptr;
+    struct ggml_tensor * ffn_post_conv    = nullptr;
+    struct ggml_tensor * ffn_res_query    = nullptr;
+
+    // Inkling-2 DSpark per-layer DFlare + separate context KV projections
+    struct ggml_tensor * dflare_norm      = nullptr;
+    struct ggml_tensor * wk_ctx           = nullptr;
+    struct ggml_tensor * wv_ctx           = nullptr;
+    struct ggml_tensor * attn_k_norm_ctx  = nullptr;
 
     struct llama_layer_posnet posnet;
 
@@ -721,6 +762,7 @@ struct llama_model {
 
     struct ggml_tensor * output_norm     = nullptr;
     struct ggml_tensor * output_res_score = nullptr; // kimi-k3: final cross-layer residual mix
+    struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_b        = nullptr;
@@ -765,9 +807,11 @@ struct llama_model {
     struct ggml_tensor * per_layer_tok_embd_scale = nullptr;
     struct ggml_tensor * per_layer_tok_embd_bias  = nullptr;   // EXL3 n-gram tables: per-head bias [head_dim, n_heads]
 
-    struct ggml_tensor * hc_head_norm = nullptr;
-    struct ggml_tensor * hc_head_down = nullptr;
-    struct ggml_tensor * hc_head_up   = nullptr;
+    struct ggml_tensor * hc_head_norm   = nullptr;
+    struct ggml_tensor * hc_head_down   = nullptr;
+    struct ggml_tensor * hc_head_down_s = nullptr;
+    struct ggml_tensor * hc_head_up     = nullptr;
+    struct ggml_tensor * hc_head_up_s   = nullptr;
     struct ggml_tensor * per_layer_model_proj = nullptr;
     struct ggml_tensor * per_layer_proj_norm  = nullptr;
 
@@ -784,23 +828,65 @@ struct llama_model {
     // output head's own quant type (bit-identical row gather).
     struct mtp_draft_vocab_state {
         ggml_context_ptr        ctx;
-        ggml_backend_buffer_ptr buf;
-        struct ggml_tensor * ids     = nullptr;
-        struct ggml_tensor * compact = nullptr;
-        bool                   attempted = false;
+        ggml_backend_buffer_ptr buf;  // USAGE_WEIGHTS: compact head rows
+        ggml_context_ptr        vctx;
+        ggml_backend_buffer_ptr vbuf; // USAGE_ANY: dynamic ids + scratch_ids (no CUDA graph invalidation)
+        struct ggml_tensor * ids         = nullptr;
+        struct ggml_tensor * compact     = nullptr;
+        struct ggml_tensor * scratch_ids = nullptr; // [2 * supp_cap] I32 (src_rows | dst_slots)
+        const struct ggml_tensor * src_output = nullptr;
+        ggml_backend_dev_t   dev         = nullptr;
+        int64_t              supp_offset = 0;
+        int64_t              supp_cap    = 0;
+        int64_t              ring_pos    = 0;
+        std::vector<uint64_t> base_bitmap;
+        std::vector<int32_t>  slot_tok;
+        std::unordered_map<int32_t, int32_t> tok_to_slot;
+        std::mutex           mtx;
+        bool                 attempted = false;
     } mtp_draft_vocab;
 
     // dspark
-    struct ggml_tensor * dspark_markov_w1   = nullptr;
-    struct ggml_tensor * dspark_markov_w2   = nullptr;
-    struct ggml_tensor * dspark_markov_w2_s = nullptr;
-    struct ggml_tensor * dspark_conf_proj   = nullptr;
-    struct ggml_tensor * dspark_conf_proj_b = nullptr;
+    struct ggml_tensor * dspark_markov_w1          = nullptr;
+    struct ggml_tensor * dspark_markov_w2          = nullptr;
+    struct ggml_tensor * dspark_markov_w2_s        = nullptr;
+    struct ggml_tensor * dspark_conf_proj          = nullptr;
+    struct ggml_tensor * dspark_conf_proj_b        = nullptr;
+    // Inkling-2 DSpark (DFlare + recurrent rnn_hidden Markov head)
+    struct ggml_tensor * dspark_fuse_weight        = nullptr; // [n_taps, n_layers+1] F32 (pre-softmaxed alpha)
+    struct ggml_tensor * dspark_mask_embed         = nullptr; // [n_embd]
+    struct ggml_tensor * dspark_markov_dflare_norm = nullptr; // [n_embd]
+    struct ggml_tensor * dspark_rnn_proj_state     = nullptr; // [2*rank, 3*rank]
+    struct ggml_tensor * dspark_rnn_proj_ctx       = nullptr; // [2*n_embd, 3*rank]
+    struct ggml_tensor * dspark_rnn_proj_b         = nullptr; // [3*rank]
+    struct ggml_tensor * dspark_hidden_out         = nullptr; // [rank, n_embd]
+    struct ggml_tensor * dspark_hidden_out_b       = nullptr; // [n_embd]
+    struct ggml_tensor * dspark_fold_w             = nullptr; // [rank, n_vocab_real] BF16 (folded output @ hidden_out)
+    struct ggml_tensor * dspark_fold_b             = nullptr; // [n_vocab_real] F32 (folded output @ hidden_out_b)
+    int64_t              dspark_real_vocab         = 0;       // target unpadded vocab size (e.g. 200058 for Inkling-2)
 
     // DFlash2 path selector.
     struct ggml_tensor * dflash2_selector_hidden = nullptr;
     struct ggml_tensor * dflash2_selector_pred   = nullptr;
     struct ggml_tensor * dflash2_selector_succ   = nullptr;
+    // Target-lossless narrowed DFlash2 draft LM head (frequent BPE + special + dynamic OOV supplement).
+    struct ggml_tensor * dflash2_draft_head      = nullptr; // [n_embd, n_draft_vocab] BF16 or F8_E4M3
+    struct ggml_tensor * dflash2_draft_head_s    = nullptr; // [n_draft_vocab] F32 row scales (if F8_E4M3)
+    struct ggml_tensor * dflash2_draft_vocab     = nullptr; // [n_draft_vocab] I32 -> target token IDs
+    struct dflash2_draft_supp_state {
+        const struct ggml_tensor * src_output    = nullptr; // target full lm_head [n_embd, n_vocab]
+        const struct ggml_tensor * src_output_s  = nullptr; // target full lm_head F32 row scales (if FP8)
+        struct ggml_tensor       * scratch_ids   = nullptr; // [2 * supp_cap] I32 device scratch (src_rows | dst_slots)
+        int64_t base_bpe_n    = 0;
+        int64_t special_base  = 0;
+        int64_t special_count = 0;
+        int64_t supp_offset   = 0;
+        int64_t supp_cap      = 0;
+        int64_t ring_pos      = 0;
+        std::vector<int32_t> slot_tok;
+        std::unordered_map<int32_t, int32_t> tok_to_slot;
+        std::mutex mtx;
+    } dflash2_supp;
 
     // Upstream DFlash compatibility schema.
     struct ggml_tensor * dflash_selector_prev   = nullptr;
@@ -916,6 +1002,9 @@ struct llama_model {
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 
+    // start reading, in the background, the host lookup-table rows these tokens will gather (see llama_prefetch_tokens)
+    virtual void prefetch_tokens(const llama_ubatch & ubatch, const llama_memory_i * mem) const { GGML_UNUSED(ubatch); GGML_UNUSED(mem); }
+
     virtual void load_stats  (llama_model_loader & ml) = 0;
     virtual void load_hparams(llama_model_loader & ml) = 0;
     virtual void load_vocab  (llama_model_loader & ml) = 0;
@@ -925,6 +1014,13 @@ struct llama_model {
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
+
+    // optional, runs after the scale pass
+    virtual void post_arch_tensors(llama_model_loader &) {}
+
+    // number of distinct physical weight layers and mapping from logical cache slot to physical weight layer
+    virtual int n_layer_weight() const { return hparams.n_layer_all; }
+    virtual int layer_weight_idx(int il) const { return il; }
 
 protected:
     llama_model_params params;

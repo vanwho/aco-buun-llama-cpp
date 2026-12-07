@@ -6,17 +6,17 @@
 extern "C" {
 #endif
 
-// Fork wire namespace: upstream 8 has different op/type IDs. The high bit
-// prevents either peer from treating the other's tensors as compatible.
-#define RPC_PROTO_MAJOR_VERSION    (0x80 | 8)
-#define RPC_PROTO_MINOR_VERSION    1
+// Fork wire namespace: ACO and upstream opcode/type assignments differ. The
+// high bit prevents either peer from treating the other's tensors as compatible.
+#define RPC_PROTO_MAJOR_VERSION    (0x80 | 10)
+#define RPC_PROTO_MINOR_VERSION    0
 // HELLO checks major/minor only. An enum/layout change must bump a checked
 // version, not merely this informational patch field.
 #define RPC_PROTO_PATCH_VERSION    0
 
 #ifdef  __cplusplus
-static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT changed - review fork RPC wire version");
-static_assert(GGML_TYPE_COUNT == 92, "GGML_TYPE_COUNT changed - review fork RPC wire version");
+static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT changed - review fork RPC wire version");
+static_assert(GGML_TYPE_COUNT == 93, "GGML_TYPE_COUNT changed - review fork RPC wire version");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16

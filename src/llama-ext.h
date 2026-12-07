@@ -38,6 +38,16 @@ LLAMA_API void llama_set_dflash_proposal_uniforms(
         const float * values,
         int32_t n);
 
+// Hint: these tokens will be decoded next in seq_id from pos on. Starts reading, in the background, the
+// host lookup-table rows they will gather, so a speculative caller can overlap the reads with its drafter.
+// LLAMA_PREFETCH_HINT=0 disables it.
+LLAMA_API void llama_prefetch_tokens(
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos pos,
+        const llama_token * tokens,
+        int32_t n_tokens);
+
 // Internal speculative memory operations: real mutations with ordinary accounting, but no global
 // checkpoint-lineage publication for a caller-proven disposable backup or rejected suffix.
 LLAMA_API bool llama_memory_seq_rm_transient(
@@ -187,6 +197,10 @@ LLAMA_API int32_t llama_model_n_attn_ownable(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+// Host memory a load can still claim, capped by any container memory limit.
+// Returns false where the platform does not report it.
+LLAMA_API bool llama_host_memory_available(uint64_t * bytes);
+
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 // Resident cache-state allocation for one context, split into mutually-exclusive physical
@@ -269,6 +283,7 @@ LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t 
 // run without a host round trip. Those decodes produce no logits or nextn rows.
 // Returns false when unsupported (tensor split, allocation failure).
 LLAMA_API bool llama_set_mtp_draft_chain(struct llama_context * ctx, bool enable);
+LLAMA_API void llama_set_mtp_draft_chain_prob(struct llama_context * ctx, bool need_prob);
 // Seed the stages for the first draft decode (synchronous upload).
 LLAMA_API void llama_mtp_draft_chain_seed(struct llama_context * ctx, llama_token token, const float * h);
 // After a draft decode: queue the drafted token and its confidence (top-1 share
@@ -346,3 +361,7 @@ LLAMA_API uint32_t llama_model_get_tok_embd(const struct llama_model * model, fl
 // speculative-scale head, split/host head buffer, LLAMA_MTP_VOCAB_MAP=0).
 // See src/llama-mtp-vocab.h.
 LLAMA_API bool llama_model_init_mtp_draft_vocab(const struct llama_model * model);
+LLAMA_API void llama_model_mtp_draft_vocab_ingest(
+        const struct llama_model * model,
+        const llama_token        * tokens,
+        int32_t                    n_tokens);

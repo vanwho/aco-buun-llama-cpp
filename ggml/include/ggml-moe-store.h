@@ -52,6 +52,9 @@ GGML_API size_t ggml_moe_store_span(size_t offset, size_t size);
 GGML_API void * ggml_moe_store_read(
         struct ggml_moe_store * store, int file, uint64_t offset, size_t size,
         void * dst, int priority, ggml_moe_store_done_t done, void * user);
+// Serves the queued pieces of the reads started with user at priority where that
+// is sooner; pieces already reading are left as they are.
+GGML_API void ggml_moe_store_promote(struct ggml_moe_store * store, void * user, int priority);
 
 // Registry of read-only file mappings, so a tier can read a mapped tensor's
 // bytes from its file instead of faulting them in. map duplicates fd; unmap
@@ -63,6 +66,11 @@ GGML_API void ggml_moe_store_unmap(const void * addr, size_t size);
 // ptr's position in it; each may be NULL.
 GGML_API bool ggml_moe_store_find(const void * ptr, size_t size, char * path, size_t path_size,
         uint64_t * file, uint64_t * offset);
+
+// Host memory this process could still make unreclaimable, which bounds how much of the
+// mapped weights can stay in the page cache: the tightest cgroup v2 limit above it less
+// its anonymous, shared and kernel memory, and at most MemAvailable; SIZE_MAX when unknown.
+GGML_API size_t ggml_moe_store_host_room(void);
 
 #ifdef __cplusplus
 }

@@ -38,6 +38,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -309,15 +310,18 @@ bool llama_kv_cache::vbr_hard_seal_step_blocked(
 // Tensor-split step graphs benefit from fewer read-extent shape changes. Scope
 // that policy to this cache's model; creating another model must not change it.
 uint32_t llama_kv_cache::get_pad_floor() const {
-    static const uint32_t env_cells = [] {
+    static const int env_raw = [] {
         const char * env = getenv("LLAMA_KV_PAD");
-        uint32_t v = env != nullptr ? (uint32_t) atoi(env) : 256u;
-        if (v < 256u || (v & (v - 1)) != 0) {
-            v = 256u;
+        if (env == nullptr) {
+            return -1;
         }
-        return v;
+        int v = atoi(env);
+        return (v >= 256 && (v & (v - 1)) == 0) ? v : 256;
     }();
-    return std::max(env_cells, model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? 2048u : 256u);
+    const uint32_t arch_default =
+        (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_DFLASH) ? 512u : 256u;
+    const uint32_t base_cells = env_raw > 0 ? (uint32_t) env_raw : arch_default;
+    return std::max(base_cells, model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? 2048u : base_cells);
 }
 
 // Resolve a ladder step to its codec-owned representation type. Movability is defined by
@@ -429,6 +433,11 @@ static bool ggml_type_is_turbo_tcq(enum ggml_type t) {
 
 static bool ggml_type_is_turbo(enum ggml_type t) {
     return ggml_is_turbo_kv_type(t);
+}
+
+// latent channels ahead of the rope ones in an MLA K head ([nope | rope]); 0 for any other K
+static uint32_t k_n_nope(const llama_hparams & hparams, uint32_t il) {
+    return hparams.n_lora_kv > 0 ? hparams.n_embd_head_k(il) - hparams.n_rot(il) : 0;
 }
 
 // Resolve the backend's turbo/VBR vtable (ggml-vbr.h) for a KV buffer type. Returns nullptr
@@ -1040,7 +1049,7 @@ llama_kv_cache::llama_kv_cache(
              const char *   name_tag,
     const struct llama_kv_pager_snapshot * pager_plan) :
     model(model), hparams(hparams), vbr_params_(vbr), v_trans(v_trans),
-    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
+    unified(unified), n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : kv_cells_make(unified ? 1 : n_seq_max, kv_size)),
     v_cells(*v_cells_impl) {
@@ -1159,11 +1168,10 @@ llama_kv_cache::llama_kv_cache(
     // source cache's layout — either way this cache's streams must fit inside the vector
     GGML_ASSERT(v_cells.size() >= n_stream);
 
-    // by default, all sequence ids are mapped to the 0th stream
-    seq_to_stream.resize(LLAMA_MAX_SEQ, 0);
+    // Map each logical sequence id in the configured domain to its physical stream.
+    seq_to_stream.resize(unified ? LLAMA_MAX_SEQ : n_seq_max, 0);
 
     if (n_stream > 1) {
-        seq_to_stream.resize(n_stream, 0);
         for (uint32_t s = 0; s < n_stream; ++s) {
             seq_to_stream[s] = s;
         }
@@ -1282,76 +1290,66 @@ llama_kv_cache::llama_kv_cache(
             // The no-alloc fit construction takes this same path, so its host-memory price and
             // the real allocation stay identical.
             if (cpu_bound_kv) {
-                const auto cpu_type = [&](ggml_type type, bool pinned) {
+                // without turbo padding a quantized head must hold whole blocks, else it stays f16
+                const auto cpu_type = [&](ggml_type type, bool pinned, uint32_t head) {
                     const bool needs_q8 = (vbr_params_.dynamic && ggml_type_is_turbo(type)) ||
                         (vbr_params_.dynamic && !pinned && type == GGML_TYPE_F16);
-                    return needs_q8 ? GGML_TYPE_Q8_0 : type;
+                    const ggml_type t = needs_q8 ? GGML_TYPE_Q8_0 : type;
+                    return dynamic_turbo_layout || head % ggml_blck_size(t) == 0 ? t : GGML_TYPE_F16;
                 };
-                const ggml_type cpu_type_k = cpu_type(layer_type_k, vbr_params_.pin_k);
-                const ggml_type cpu_type_v = cpu_type(layer_type_v, vbr_params_.pin_v);
-                const bool pinned_to_q8 = cpu_type_k != layer_type_k || cpu_type_v != layer_type_v;
+                const ggml_type cpu_type_k = cpu_type(layer_type_k, vbr_params_.pin_k, hparams.n_embd_head_k(il));
+                // a transposed V is written one element per row, which no quantized type can hold
+                const ggml_type cpu_type_v = cpu_type(layer_type_v, vbr_params_.pin_v || v_trans, hparams.n_embd_head_v(il));
+                const bool cpu_retyped = cpu_type_k != layer_type_k || cpu_type_v != layer_type_v;
                 layer_type_k = cpu_type_k;
                 layer_type_v = cpu_type_v;
-                if (pinned_to_q8) {
+                if (cpu_retyped) {
                     static bool warned = false;
                     if (!warned) {
-                        LLAMA_LOG_WARN("llama_kv_cache: CPU-bound movable KV sides pinned at q8_0 "
-                                "(partial offload; excluded from the VBR degrade ladder)\n");
+                        LLAMA_LOG_WARN("llama_kv_cache: CPU-bound movable KV sides retyped to q8_0 (f16 where the head is not a "
+                                "multiple of the q8_0 block); excluded from the VBR degrade ladder\n");
                         warned = true;
                     }
                 }
             }
         }
 
-        // Turbo FA vec kernel supports head_dim <= 512.
-        // Fall back to f16 for layers with larger head dimensions.
-        {
-            const uint32_t head_k = hparams.n_embd_head_k(il);
-            const uint32_t head_v = hparams.n_embd_head_v(il);
-            if (ggml_type_is_turbo(layer_type_k) && head_k > 512) {
+        // Turbo pads K and V to one common head width (below), and FA needs a kernel for that width:
+        // fall back to f16 on both sides when it has none.
+        const bool turbo_k = ggml_type_is_turbo(layer_type_k);
+        const bool turbo_v = has_v && ggml_type_is_turbo(layer_type_v);
+        if ((turbo_k || turbo_v) && !hparams.turbo_head_supported(il)) {
+            if (turbo_k) {
                 layer_type_k = GGML_TYPE_F16;
-                static bool logged_k = false;
-                if (!logged_k) {
-                    LLAMA_LOG_WARN("llama_kv_cache: layer %d head_dim_k=%u > 512, falling back to f16 K (turbo FA limit)\n", il, head_k);
-                    logged_k = true;
-                }
             }
-            if (ggml_type_is_turbo(layer_type_v) && head_v > 512) {
+            if (turbo_v) {
                 layer_type_v = GGML_TYPE_F16;
-                static bool logged_v = false;
-                if (!logged_v) {
-                    LLAMA_LOG_WARN("llama_kv_cache: layer %d head_dim_v=%u > 512, falling back to f16 V (turbo FA limit)\n", il, head_v);
-                    logged_v = true;
-                }
+            }
+            static bool logged = false;
+            if (!logged) {
+                LLAMA_LOG_WARN("llama_kv_cache: layer %d head_dim K=%u V=%u (turbo width %u) unsupported by turbo FA, falling back to f16\n",
+                    il, hparams.n_embd_head_k(il), hparams.n_embd_head_v(il), hparams.turbo_head_pad(il));
+                logged = true;
             }
         }
 
-        // Turbo head padding: FWHT requires head_dim % 128 == 0
-        // Pad per-head to nearest 128 with zeros (contribute nothing via Parseval's theorem)
+        // Turbo head padding: the FWHT needs heads that are a multiple of 128, so a turbo side zero-pads K and V
+        // to one common head width (zeros contribute nothing via Parseval; flash attention needs equal K and V
+        // widths). A K-only MLA cache has no V side, so its unused V type must not pad K.
         uint32_t n_embd_k_alloc = n_embd_k_gqa;
         uint32_t n_embd_v_alloc = n_embd_v_gqa;
-        {
-            if (ggml_type_is_turbo(layer_type_k) || dynamic_turbo_layout) {
-                uint32_t head_k = hparams.n_embd_head_k(il);
-                uint32_t padded = ((head_k + 127) / 128) * 128;
-                if (padded > head_k) {
-                    n_embd_k_alloc = padded * hparams.n_head_kv(il);
-                }
+        if (ggml_type_is_turbo(layer_type_k) || (has_v && ggml_type_is_turbo(layer_type_v)) || dynamic_turbo_layout) {
+            const uint32_t n_head_kv = hparams.n_head_kv(il);
+            const uint32_t head_pad  = hparams.turbo_head_pad(il);
+            n_embd_k_alloc = head_pad * n_head_kv;
+            if (!v_trans) {
+                n_embd_v_alloc = head_pad * n_head_kv;
             }
-            if ((ggml_type_is_turbo(layer_type_v) || dynamic_turbo_layout) && !v_trans) {
-                uint32_t head_v = hparams.n_embd_head_v(il);
-                uint32_t padded = ((head_v + 127) / 128) * 128;
-                if (padded > head_v) {
-                    n_embd_v_alloc = padded * hparams.n_head_kv(il);
-                }
-            }
-            if (n_embd_k_alloc != n_embd_k_gqa || n_embd_v_alloc != n_embd_v_gqa) {
-                static bool logged = false;
-                if (!logged) {
-                    LLAMA_LOG_INFO("llama_kv_cache: turbo head padding: %u -> %u per head\n",
-                        hparams.n_embd_head_k(il), ((hparams.n_embd_head_k(il) + 127) / 128) * 128);
-                    logged = true;
-                }
+            static bool logged = false;
+            if (!logged && (n_embd_k_alloc != n_embd_k_gqa || n_embd_v_alloc != n_embd_v_gqa)) {
+                LLAMA_LOG_INFO("llama_kv_cache: turbo head padding: K %u -> %u, V %u -> %u per head\n",
+                    hparams.n_embd_head_k(il), n_embd_k_alloc / n_head_kv, hparams.n_embd_head_v(il), n_embd_v_alloc / n_head_kv);
+                logged = true;
             }
         }
 
@@ -1420,16 +1418,16 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa,
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_alloc,
                     pager_plan_ ? physical_kv_size_ : kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa,
+            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_alloc,
                     pager_plan_ ? physical_kv_size_ : kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, k_stream, v_stream,
-                { hparams.turbo_meansub_id, (int) il } });
+        const int v_head_stride = has_v && hparams.n_head_kv(il) > 0 ? (int) (n_embd_v_alloc / hparams.n_head_kv(il)) : 0;
+        layers.push_back({ il, k, v, k_stream, v_stream, { hparams.turbo_meansub_id, (int) il, v_head_stride } });
         layer_is_shared.push_back(false);
 
         // TurboQuant: create rotation matrix tensors (once, shared across layers)
@@ -2203,10 +2201,14 @@ llama_kv_cache::llama_kv_cache(
         const bool classic_dynamic = vbr_params_.dynamic &&
             vbr_params_.codec == LLAMA_VBR_CODEC_CLASSIC;
 
+        // the K-only MLA writer (build_attn_inp_k) stores K unrotated; only DSv4 rotates its K-only caches itself
+        const bool k_written_unrotated = hparams.is_mla() &&
+            model.arch != LLM_ARCH_DEEPSEEK4 && model.arch != LLM_ARCH_DEEPSEEK41;
+
         bool attn_rot_k =
             !attn_rot_disable &&
             n_embd_head_k_all > 0 &&
-            (ggml_is_quantized(type_k) || classic_dynamic) && !is_turbo_k &&
+            (ggml_is_quantized(type_k) || classic_dynamic) && !is_turbo_k && !k_written_unrotated &&
             hparams.n_embd_head_k() % 64 == 0;
 
         // always create Hadamard rotation tensors for DeepSeek lightning indexers
@@ -7284,8 +7286,9 @@ bool llama_kv_cache::seq_rm_impl(
         return true;
     }
 
-    // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
-    GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+    if (seq_id != -1 && (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size())) {
+        return true;
+    }
 
     const bool remove_all = p0 < 0 && p1 < 0;
     if (p0 < 0) {
@@ -7547,8 +7550,12 @@ bool llama_kv_cache::seq_cp_impl(
         return false;
     }
 
-    GGML_ASSERT(seq_id_src >= 0 && (size_t) seq_id_src < seq_to_stream.size());
-    GGML_ASSERT(seq_id_dst >= 0 && (size_t) seq_id_dst < seq_to_stream.size());
+    if (seq_id_src < 0 || seq_id_dst < 0 ||
+            (size_t) seq_id_src >= seq_to_stream.size() || (size_t) seq_id_dst >= seq_to_stream.size()) {
+        LLAMA_LOG_ERROR("%s: sequence id out of range (src=%d, dst=%d, domain=%zu)\n",
+                __func__, (int) seq_id_src, (int) seq_id_dst, seq_to_stream.size());
+        return false;
+    }
 
     const auto s0 = seq_to_stream[seq_id_src];
     const auto s1 = seq_to_stream[seq_id_dst];
@@ -7941,7 +7948,9 @@ llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
         return other->seq_pos_min(seq_id);
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return -1;
+    }
 
     const auto & cells = v_cells[seq_to_stream[seq_id]];
 
@@ -7954,7 +7963,9 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
         return other->seq_pos_max(seq_id);
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return -1;
+    }
 
     const auto & cells = v_cells[seq_to_stream[seq_id]];
 
@@ -17326,6 +17337,29 @@ bool llama_kv_cache::get_can_shift() const {
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
     }
+    // turbo K has no turbo <-> f32 copy. The K-shift ropes whole stored heads, except an MLA K whose rope channels
+    // trail n_nope latent ones: that n_rot slice must not cut a quant block or the Hadamard group build_rope_shift
+    // undoes, and a CPU copy cannot requantize it (strided quantized dst)
+    for (const auto & layer : layers) {
+        const uint32_t il = layer.il;
+        if (hparams.rope_type == LLAMA_ROPE_TYPE_NONE || !hparams.has_rope(il)) {
+            continue;
+        }
+        const ggml_type type = layer.k->type;
+        if (ggml_type_is_turbo(type)) {
+            return false;
+        }
+        const uint32_t n_rot  = hparams.n_rot(il);
+        const uint32_t n_nope = k_n_nope(hparams, il);
+        if (n_nope == 0) {
+            continue;
+        }
+        const bool     quant = ggml_is_quantized(type);
+        const uint32_t g     = std::lcm(std::max(n_rot_k, 1u), quant ? (uint32_t) ggml_blck_size(type) : 1u);
+        if (n_rot % g != 0 || n_nope % g != 0 || (quant && ggml_backend_buffer_is_host(layer.k->buffer))) {
+            return false;
+        }
+    }
     if (hparams.n_pos_per_embd() > 1) {
         return supports_qwen4_text_mrope_shift();
     }
@@ -17970,6 +18004,120 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
 }
 
+void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    const int64_t n_kv = dst->ne[0];
+    const uint32_t n_tokens = ubatch->n_tokens;
+    const size_t n_elems = (size_t) n_kv * n_tokens;
+
+    const bool direct_host = dst->buffer && ggml_backend_buffer_is_host(dst->buffer);
+    thread_local std::vector<int32_t> scratch;
+    int32_t * out = nullptr;
+    if (direct_host) {
+        out = (int32_t *) dst->data;
+    } else {
+        if (scratch.size() < n_elems) {
+            scratch.resize(n_elems);
+        }
+        out = scratch.data();
+    }
+
+    // Fast path for contiguous single-stream prefix (matches set_input_kq_mask_contiguous):
+    // avoids O(n_tokens * n_kv) cell metadata lookups and lets the compiler vectorize row fills.
+    bool fast_ok = n_tokens >= 32 && n_kv > 0 && extent <= (uint32_t) INT32_MAX;
+    uint32_t common_strm = 0;
+    if (fast_ok) {
+        common_strm = seq_to_stream.at(ubatch->seq_id[0][0]);
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            if (seq_to_stream.at(ubatch->seq_id[i][0]) != common_strm || ubatch->pos[i] < 0) {
+                fast_ok = false;
+                break;
+            }
+        }
+    }
+    if (fast_ok) {
+        const auto & cells = v_cells.at(common_strm);
+        if (cells.is_empty(0) || cells.pos_get(0) < 0) {
+            fast_ok = false;
+        } else {
+            const int64_t first = cells.pos_get(0);
+            int64_t used = 0;
+            while (used < n_kv && !cells.is_empty(used)) {
+                if (cells.pos_get(used) != first + used) {
+                    fast_ok = false;
+                    break;
+                }
+                ++used;
+            }
+            if (fast_ok) {
+                for (int64_t j = used; j < n_kv; ++j) {
+                    if (!cells.is_empty(j)) {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (fast_ok) {
+                const int32_t ext_i32 = (int32_t) extent;
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    const int64_t q     = ubatch->pos[i];
+                    const int64_t end   = std::clamp(q + 1 - first, int64_t(0), used);
+                    const int64_t begin = std::clamp(q - int64_t(extent) + 1 - first, int64_t(0), end);
+                    int32_t * row = out + (int64_t) i * n_kv;
+                    std::fill_n(row, begin, ext_i32);
+                    int32_t d = (int32_t) (q - first - begin);
+                    for (int64_t j = begin; j < end; ++j) {
+                        row[j] = d--;
+                    }
+                    std::fill_n(row + end, n_kv - end, ext_i32);
+                }
+            }
+        }
+    }
+
+    if (!fast_ok) {
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
+            int32_t * row = out + (int64_t) i * n_kv;
+            const int64_t pi = int64_t(ubatch->pos[i]);
+            for (int64_t j = 0; j < n_kv; ++j) {
+                const int64_t distance = cells.is_empty(j) ? -1 : pi - cells.pos_get(j);
+                row[j] = distance >= 0 && distance < int64_t(extent) ? (int32_t) distance : (int32_t) extent;
+            }
+        }
+    }
+
+    if (!direct_host) {
+        ggml_backend_tensor_set(dst, out, 0, ggml_nbytes(dst));
+    }
+}
+
+void llama_kv_cache::set_input_k_pos(ggml_tensor * dst, llama_seq_id seq_id) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    const int64_t n_kv = dst->ne[0];
+    const auto & cells = v_cells.at(seq_to_stream.at(seq_id));
+
+    const bool direct_host = dst->buffer && ggml_backend_buffer_is_host(dst->buffer);
+    thread_local std::vector<int32_t> scratch;
+    int32_t * out = nullptr;
+    if (direct_host) {
+        out = (int32_t *) dst->data;
+    } else {
+        if ((int64_t) scratch.size() < n_kv) {
+            scratch.resize((size_t) n_kv);
+        }
+        out = scratch.data();
+    }
+
+    for (int64_t j = 0; j < n_kv; ++j) {
+        out[j] = (cells.is_empty(j) || !cells.seq_has(j, seq_id)) ? -1 : (int32_t) cells.pos_get(j);
+    }
+
+    if (!direct_host) {
+        ggml_backend_tensor_set(dst, out, 0, ggml_nbytes(dst));
+    }
+}
+
 void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -18149,19 +18297,23 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
                                 : hparams.rope_type;
     ggml_tensor * tmp;
 
-    if (ggml_is_quantized(cur->type)) {
-        // dequantize to f32 -> RoPE -> quantize back
+    if (rot || (cur->type != GGML_TYPE_F16 && cur->type != GGML_TYPE_F32)) {
+        // RoPE takes f32/f16 only, and a rotated K must be rotated back first: f32 -> RoPE -> copy back
         tmp = ggml_cast(ctx, cur, GGML_TYPE_F32);
 
         // rotate back
-        tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        if (rot) {
+            tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        }
 
         tmp = ggml_rope_ext(ctx, tmp,
                 shift, factors, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
                 yarn_ext_factor, yarn_attn_factor, yarn_beta_fast, yarn_beta_slow);
 
         // rotate fwd
-        tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        if (rot) {
+            tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        }
 
         tmp = ggml_cpy(ctx, tmp, cur);
     } else {
@@ -18224,23 +18376,23 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
             continue;
         }
 
-        const int64_t n_head_kv    = hparams.n_head_kv(il);
-        const int64_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+        const int64_t n_head_kv = hparams.n_head_kv(il);
 
-        const auto n_rot         = hparams.n_rot(il);
-        const auto n_embd_head_k = hparams.n_embd_head_k(il);
-        const auto n_embd_nope   = hparams.n_lora_kv > 0 ? n_embd_head_k - n_rot : 0;
+        const uint32_t n_rot       = hparams.n_rot(il);
+        const uint32_t n_embd_nope = k_n_nope(hparams, il);
 
         const float freq_base_l  = model.get_rope_freq_base (cparams, il);
         const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
 
         ggml_tensor * rope_factors = model.get_rope_factors(cparams, il);
 
+        // MLA K: its trailing n_rot channels; any other K: whole stored heads (see get_can_shift)
+        const int64_t head_w = layer.k->ne[0] / n_head_kv;
         ggml_tensor * k =
             ggml_view_3d(ctx, layer.k,
-                n_rot, n_head_kv, get_size()*n_stream,
-                ggml_row_size(layer.k->type, n_embd_head_k),
-                ggml_row_size(layer.k->type, n_embd_k_gqa),
+                n_embd_nope > 0 ? n_rot : head_w, n_head_kv, get_size()*n_stream,
+                ggml_row_size(layer.k->type, head_w),
+                layer.k->nb[1],
                 ggml_row_size(layer.k->type, n_embd_nope));
 
         ggml_tensor * cur = build_rope_shift(cparams, ctx, k, inp->k_shift, inp->k_rot, rope_factors, freq_base_l, freq_scale_l, il);
@@ -18354,7 +18506,9 @@ void llama_kv_cache::state_write_range(llama_io_write_i & io, llama_seq_id seq_i
         return;
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        throw std::runtime_error(format("sequence id %d out of range [0, %zu)", (int) seq_id, seq_to_stream.size()));
+    }
 
     if (p0 < 0 || p1 <= p0) {
         throw std::runtime_error("invalid kv cache position range");
@@ -18412,7 +18566,9 @@ void llama_kv_cache::state_append_range(llama_io_read_i & io, llama_seq_id seq_i
         return;
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        throw std::runtime_error(format("sequence id %d out of range [0, %zu)", (int) seq_id, seq_to_stream.size()));
+    }
 
     if (p0 < 0 || p1 <= p0) {
         throw std::runtime_error("invalid kv cache position range");
@@ -18486,8 +18642,9 @@ const slot_info_vec_t *   sinfos_in) try {
 
     GGML_UNUSED(flags);
 
-    // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
-    GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+    if (seq_id != -1 && (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size())) {
+        throw std::runtime_error(format("sequence id %d out of range [0, %zu)", (int) seq_id, seq_to_stream.size()));
+    }
 
     if (sinfos_out) {
         sinfos_out->assign(n_stream, slot_info{});
@@ -18560,6 +18717,12 @@ const slot_info_vec_t *   sinfos_in) try {
         imported = true;
     }
 
+    // A valid empty per-sequence checkpoint (0 cells across all streams) must replace an
+    // occupied destination sequence with empty KV without disturbing other sequences.
+    if (seq_id != -1 && !imported) {
+        seq_rm(seq_id, -1, -1);
+    }
+
     // state_read_data adopts bytes in their native current tier (including mixed-tier caches).
     // Count the completed adoption once, independently of how many streams it populated.
     if (imported) {
@@ -18629,7 +18792,8 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
         for (uint32_t i = range.first; i < range.second; ++i) {
             std::vector<llama_seq_id> seq_ids;
 
-            for (llama_seq_id cur = 0; cur < (int) n_seq_max; ++cur) {
+            const int n_seq_domain = unified ? LLAMA_MAX_SEQ : (int) n_seq_max;
+            for (llama_seq_id cur = 0; cur < n_seq_domain; ++cur) {
                 if (cur == seq_id || seq_id == -1) {
                     if (cells.seq_has(i, cur)) {
                         seq_ids.push_back(cur);
@@ -18874,10 +19038,6 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
     for (const auto & layer : layers) {
-        const uint32_t il = layer.il;
-
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[cr.strm];
 
         // Write key type
@@ -18885,7 +19045,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         io.write(&k_type_i, sizeof(k_type_i));
 
         // Write row size of key
-        const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const uint64_t k_size_row = ggml_row_size(k->type, k->ne[0]);
         io.write(&k_size_row, sizeof(k_size_row));
 
         // Read each range of cells of k_size length and write out
@@ -18898,10 +19058,6 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
     if (!v_trans) {
         for (const auto & layer : layers) {
-            const uint32_t il = layer.il;
-
-            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
-
             auto * v = layer.v_stream[cr.strm];
             if (!v) {
                 continue;
@@ -18912,7 +19068,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             io.write(&v_type_i, sizeof(v_type_i));
 
             // Write row size of value
-            const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+            const uint64_t v_size_row = ggml_row_size(v->type, v->ne[0]);
             io.write(&v_size_row, sizeof(v_size_row));
 
             // Read each range of cells of v_size length and write out
@@ -19141,6 +19297,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             io.read(&pos,      sizeof(pos));
             io.read(&n_seq_id, sizeof(n_seq_id));
 
+            if (n_seq_id == 0) {
+                LLAMA_LOG_ERROR("%s: serialized live kv cell %u has zero sequence owners\n", __func__, i);
+                return false;
+            }
+
             cells.pos_set(i, pos);
 
             if (has_cell_ext()) {
@@ -19149,12 +19310,13 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 cells.ext_set(i, ext);
             }
 
+            const uint32_t n_seq_domain = unified ? (uint32_t) LLAMA_MAX_SEQ : n_seq_max;
             for (uint32_t j = 0; j < n_seq_id; ++j) {
                 llama_seq_id seq_id;
                 io.read(&seq_id, sizeof(seq_id));
 
-                if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max) {
-                    LLAMA_LOG_ERROR("%s: invalid seq_id, %d is out of range [0, %u)\n", __func__, seq_id, n_seq_max);
+                if (seq_id < 0 || (uint32_t) seq_id >= n_seq_domain) {
+                    LLAMA_LOG_ERROR("%s: invalid seq_id, %d is out of range [0, %u)\n", __func__, seq_id, n_seq_domain);
                     return false;
                 }
 
@@ -19430,8 +19592,6 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[strm];
 
         // Read type of key
@@ -19446,7 +19606,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         // Read row size of key
         uint64_t k_size_row_ref;
         io.read(&k_size_row_ref, sizeof(k_size_row_ref));
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = ggml_row_size(k->type, k->ne[0]);
         if (k_size_row != k_size_row_ref) {
             LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
             return false;
@@ -19461,8 +19621,6 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     if (!this->v_trans) {
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
-
-            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
             auto * v = layer.v_stream[strm];
             if (!v) {
@@ -19481,7 +19639,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             // Read row size of value
             uint64_t v_size_row_ref;
             io.read(&v_size_row_ref, sizeof(v_size_row_ref));
-            const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+            const size_t v_size_row = ggml_row_size(v->type, v->ne[0]);
             if (v_size_row != v_size_row_ref) {
                 LLAMA_LOG_ERROR("%s: mismatched value row size (%zu != %zu, layer %d)\n", __func__, v_size_row, (size_t) v_size_row_ref, il);
                 return false;
@@ -19624,13 +19782,9 @@ void llama_kv_cache::state_clear_data(uint32_t strm, const slot_info & attempted
     const bool is_contiguous = sinfo.is_contiguous();
 
     for (const auto & layer : layers) {
-        const uint32_t il = layer.il;
-
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[strm];
 
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = ggml_row_size(k->type, k->ne[0]);
 
         if (is_contiguous) {
             llama_clear_tensor_data(k, sinfo.head() * k_size_row, cell_count * k_size_row);
@@ -19652,7 +19806,7 @@ void llama_kv_cache::state_clear_data(uint32_t strm, const slot_info & attempted
         }
 
         if (!v_trans) {
-            const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+            const size_t v_size_row = ggml_row_size(v->type, v->ne[0]);
 
             if (is_contiguous) {
                 llama_clear_tensor_data(v, sinfo.head() * v_size_row, cell_count * v_size_row);
@@ -20803,6 +20957,14 @@ void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ub
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_pos_bucket(dst, ubatch);
+}
+
+void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+    kv->set_input_relative_pos(dst, ubatch, extent);
+}
+
+void llama_kv_cache_context::set_input_k_pos(ggml_tensor * dst, llama_seq_id seq_id) const {
+    kv->set_input_k_pos(dst, seq_id);
 }
 
 void llama_kv_cache_context::set_input_k_rot(ggml_tensor * dst) const {
