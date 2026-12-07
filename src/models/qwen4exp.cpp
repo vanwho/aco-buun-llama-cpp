@@ -744,6 +744,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         }
         lo = build_lora_mm(w_down, xn);
     }
+    if (!ggml_is_contiguous(lo)) {
+        lo = ggml_cont(ctx0, lo);
+    }
     lo = ggml_silu(ctx0, ggml_scale(ctx0, lo, 1.0f / (float) hc));
     ggml_tensor * gate = build_lora_mm(w_up, lo);
     cb(gate, "hc_gate", il);
@@ -796,6 +799,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         cur = ggml_dsv4_hc_post_inject(ctx0, block_out, residual, inject, 1.0f / (float) hc);
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
     } else {
+        if (!ggml_is_contiguous(inject)) {
+            inject = ggml_cont(ctx0, inject);
+        }
         ggml_tensor * w = ggml_sigmoid(ctx0, ggml_scale(ctx0, inject, 1.0f / (float) hc));
         w = ggml_scale(ctx0, w, 2.0f);
 
