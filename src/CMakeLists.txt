@@ -39,6 +39,10 @@ set(LLAMA_CORE_SOURCES
             llama-kv-cache-dsa-iswa.cpp
             llama-kv-cache-msa.cpp
             llama-kv-cache-dsv4.cpp
+            llama-kv-pager-config.cpp
+            llama-kv-residency.cpp
+            llama-kv-residency-transfer.cpp
+            llama-kv-residency-transaction.cpp
             llama-memory.cpp
             llama-memory-hybrid.cpp
             llama-memory-hybrid-iswa.cpp
