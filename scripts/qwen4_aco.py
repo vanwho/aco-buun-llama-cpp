@@ -115,6 +115,10 @@ def launch(args: argparse.Namespace) -> int:
     argv = launch_args(args.profile, Path(args.model_dir).expanduser().resolve(), args.server, args.port,
                        args.moe_cache, args.ubatch)
     env = os.environ.copy()
+    if args.verbosity is not None:
+        argv.extend(["-lv", str(args.verbosity)])
+    elif "LLAMA_QSA_TRACE_COLD" in env:
+        argv.extend(["-lv", "4"])
     compact = env.setdefault("LLAMA_QWEN4_COMPACT_INDEX", "1")
     print(f"LLAMA_QWEN4_COMPACT_INDEX={shlex.quote(compact)} {shlex.join(argv)}", flush=True)
     if args.execute:
@@ -707,6 +711,7 @@ def parser() -> argparse.ArgumentParser:
     lp.add_argument("--model-dir", required=True)
     lp.add_argument("--server", default="build-aco/bin/llama-server")
     lp.add_argument("--port", type=int, default=8080)
+    lp.add_argument("--verbosity", type=int, help="server log level; the cold trace defaults to 4")
     lp.add_argument("--moe-cache", default="4096", help="expert cache in MiB, auto, or off")
     lp.add_argument("--ubatch", type=int, choices=range(1, 129), default=64, metavar="1..128")
     lp.add_argument("--execute", action="store_true")

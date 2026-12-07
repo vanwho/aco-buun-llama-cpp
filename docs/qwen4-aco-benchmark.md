@@ -149,7 +149,8 @@ Keep the server startup log and scrape GPU/host process memory externally for
 the hardware run. Preserve allocator startup lines, pager admission and hot
 row counts, MTP reservation, peak VRAM, host RSS/locked memory, transfer bytes
 and wait time in the run directory. For the diagnostic cold run, start the
-server with `LLAMA_QSA_TRACE_COLD=1` and pass `--startup-log` and
+server with `LLAMA_QSA_TRACE_COLD=1` and log verbosity 4. The launcher selects
+that verbosity when tracing is enabled. Pass `--startup-log` and
 `--require-cold` to the benchmark. The harness reads trace lines added during
 that request and records selected host row reads, useful bytes, and packed
 staging bytes. Run timing trials with tracing disabled.
