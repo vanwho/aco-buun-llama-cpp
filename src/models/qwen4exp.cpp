@@ -1042,6 +1042,7 @@ public:
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
         res &= hot_rows          == mctx->get_qsa_hot_rows();
+        res &= all_hot           == mctx->qsa_all_hot();
 
         return res;
     }
@@ -1058,6 +1059,7 @@ public:
     ggml_tensor * hot_write_idxs = nullptr; // I64 [n_tokens]
     ggml_tensor * hot_map = nullptr;        // F32 [1, n_kv], hot slot plus one, zero for cold
     uint32_t hot_rows = 0;
+    bool all_hot = false;
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
@@ -1098,6 +1100,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new(n_tokens);
     inp->hot_rows = mctx_hyb->get_qsa_hot_rows();
+    inp->all_hot = mctx_hyb->qsa_all_hot();
     if (inp->hot_rows != 0) {
         inp->hot_write_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
         inp->hot_map = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, inp->n_kv);
@@ -1400,15 +1403,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
         archive_live = ggml_sub(ctx0, sel.live, hot_live);
         hot_ids = ggml_cast(ctx0, ggml_reshape_1d(ctx0,
                 ggml_scale_bias(ctx0, ggml_mul(ctx0, hot_slots, hot_live), 1.0f, -1.0f), width*n_q), GGML_TYPE_I32);
-        auto * logical = ggml_cast(ctx0, ggml_reshape_2d(ctx0, idx_stream, width, n_q), GGML_TYPE_F32);
-        auto * archive_slots = ggml_mul(ctx0, ggml_scale_bias(ctx0, logical, 1.0f, 1.0f), archive_live);
-        archive_ids = ggml_cast(ctx0, ggml_reshape_1d(ctx0,
-                ggml_scale_bias(ctx0, archive_slots, 1.0f, -1.0f), width*n_q), GGML_TYPE_I32);
+        if (!inp_kpool->all_hot) {
+            auto * logical = ggml_cast(ctx0, ggml_reshape_2d(ctx0, idx_stream, width, n_q), GGML_TYPE_F32);
+            auto * archive_slots = ggml_mul(ctx0, ggml_scale_bias(ctx0, logical, 1.0f, 1.0f), archive_live);
+            archive_ids = ggml_cast(ctx0, ggml_reshape_1d(ctx0,
+                    ggml_scale_bias(ctx0, archive_slots, 1.0f, -1.0f), width*n_q), GGML_TYPE_I32);
+        }
     }
 
+    if (inp_kpool->all_hot) {
+        const auto [hot_k, hot_v] = inp_kpool->mctx->get_qsa_hot_layer(il);
+        k_cells = hot_k;
+        v_cells = hot_v;
+        archive_ids = hot_ids;
+        archive_live = hot_live;
+    }
     ggml_tensor * k_sel = encoded ? ggml_get_rows_encoded(ctx0, k_cells, archive_ids) : ggml_get_rows(ctx0, k_cells, archive_ids);
     ggml_tensor * v_sel = encoded ? ggml_get_rows_encoded(ctx0, v_cells, archive_ids) : ggml_get_rows(ctx0, v_cells, archive_ids);
-    if (hot_ids) {
+    const bool mixed = hot_ids && !inp_kpool->all_hot;
+    if (mixed) {
         // Keep the full archive on its CPU backend. Only packed selected rows
         // cross the backend boundary, and dead entries carry no softmax mass.
         const int cpu_index = ggml_backend_sched_get_n_backends(sched) - 1;
@@ -1439,7 +1452,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
     ggml_tensor * causal = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, qsa_mask_cells, idx_query), width, n_q);
     ggml_tensor * mask = ggml_add(ctx0, causal, ggml_log(ctx0, archive_live));
     int64_t packed_width = width;
-    if (hot_ids) {
+    if (mixed) {
         const auto [hot_k, hot_v] = inp_kpool->mctx->get_qsa_hot_layer(il);
         auto * hot_k_sel = ggml_reshape_4d(ctx0, ggml_get_rows_encoded(ctx0, hot_k, hot_ids),
                 k_all->ne[0], k_all->ne[1], width, n_q);

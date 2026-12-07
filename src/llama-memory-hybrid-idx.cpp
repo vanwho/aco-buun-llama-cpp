@@ -229,6 +229,7 @@ void llama_memory_hybrid_idx::init_compact_index(
 
 void llama_memory_hybrid_idx::qsa_invalidate_hot() {
     std::fill(qsa_hot_slots.begin(), qsa_hot_slots.end(), qsa_hot_cell{});
+    qsa_ring_complete = false;
 }
 
 void llama_memory_hybrid_idx::index_state_restored() {
@@ -1096,8 +1097,14 @@ bool llama_memory_hybrid_idx_context::next() {
 }
 
 bool llama_memory_hybrid_idx_context::apply() {
+    if (!sinfos_qsa_hot.empty() && mem->get_mem_attn()->seq_pos_max(0) < 0) {
+        mem->qsa_invalidate_hot();
+        mem->qsa_ring_complete = true;
+    }
     bool res = apply_atomic(ctx_idx.get(), mem != nullptr ? mem->get_mem_idx() : nullptr);
     qsa_hot_write_pending = res && !sinfos_qsa_hot.empty();
+    qsa_all_hot_ = qsa_hot_write_pending && mem->qsa_ring_complete &&
+        mem->get_mem_attn()->seq_pos_max(0) < llama_pos(get_qsa_hot_rows());
 
     if (is_update) {
         // a K-shift, defrag or stream copy moves indexer keys between cells
@@ -1122,6 +1129,7 @@ void llama_memory_hybrid_idx_context::finish(bool graph_succeeded) {
         return;
     }
     qsa_hot_write_pending = false;
+    mem->qsa_ring_complete = graph_succeeded && qsa_all_hot_;
     const auto & batch = get_ubatch();
     const auto & cells = sinfos_qsa_hot.at(i_cur).idxs.at(0);
     for (uint32_t i = 0; i < batch.n_tokens; ++i) {

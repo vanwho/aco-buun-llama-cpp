@@ -143,6 +143,7 @@ private:
         uint32_t cell = UINT32_MAX;
     };
     std::vector<qsa_hot_cell> qsa_hot_slots;
+    bool qsa_ring_complete = true;
     std::vector<std::pair<ggml_tensor *, ggml_tensor *>> qsa_hot_layers;
     ggml_context_ptr qsa_hot_ctx;
     ggml_backend_buffer_ptr qsa_hot_buffer;
@@ -212,6 +213,7 @@ public:
     const llama_kv_cache_context * get_idx() const;
 
     uint32_t get_qsa_hot_rows() const;
+    bool qsa_all_hot() const { return qsa_all_hot_; }
     std::pair<ggml_tensor *, ggml_tensor *> get_qsa_hot_layer(int32_t il) const;
     void set_input_qsa_hot(ggml_tensor * write_idxs, ggml_tensor * hot_map) const;
 
@@ -239,6 +241,7 @@ private:
     const slot_info_vec_t sinfos_kpool;
     const slot_info_vec_t sinfos_qsa_hot;
     bool qsa_hot_write_pending = false;
+    bool qsa_all_hot_ = false;
 
     // null unless the model has an indexer
     const llama_memory_context_ptr ctx_idx;
