@@ -204,6 +204,19 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
             break;
         }
 
+        if (qsa_host_backing()) {
+            auto next_pos = get_mem_attn()->seq_pos_max(0) + 1;
+            for (const auto & ubatch : ubatches) {
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    if (!ubatch.token || ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != 0 || ubatch.pos[i] != next_pos) {
+                        LLAMA_LOG_ERROR("%s: QSA expects contiguous causal tokens for sequence zero\n", __func__);
+                        return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+                    }
+                    ++next_pos;
+                }
+            }
+        }
+
         auto heads_attn = get_mem_attn()->plan_slots(ubatches);
         if (heads_attn.empty()) {
             LLAMA_LOG_ERROR("%s: failed to plan attention ubatches\n", __func__);
@@ -989,6 +1002,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa_hot(ggml_tensor * write_idxs
     const auto & current = sinfos_qsa_hot.at(i_cur).idxs.at(0);
     const auto & occupied = mem->get_mem_attn()->get_cells(0);
     const uint32_t rows = get_qsa_hot_rows();
+    GGML_ASSERT(ggml_backend_buffer_is_host(write_idxs->buffer) && ggml_backend_buffer_is_host(hot_map->buffer));
     auto * writes = static_cast<int64_t *>(write_idxs->data);
     auto * map = static_cast<float *>(hot_map->data);
     std::fill_n(map, hot_map->ne[1], 0.0f);
