@@ -490,7 +490,9 @@ llama_context::llama_context(
         }
     }
 
-    switch (kv_pager.mode) {
+    // Qwen4 selects history inside each attention layer's graph. The
+    // generic turn-level selected route must not override its selection.
+    switch (kv_pager.router == llama_kv_router_mode::qsa ? llama_kv_pager_mode::off : kv_pager.mode) {
         case llama_kv_pager_mode::off:       set_kv_attention_mode(llama_kv_attention_execution_mode::off);       break;
         case llama_kv_pager_mode::observe:   set_kv_attention_mode(llama_kv_attention_execution_mode::observe);   break;
         case llama_kv_pager_mode::selective:set_kv_attention_mode(llama_kv_attention_execution_mode::selective);break;
