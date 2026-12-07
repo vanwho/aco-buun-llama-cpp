@@ -26,7 +26,8 @@ python3 scripts/qwen4_aco.py artifacts --model-dir /models/qwen4 --download
 ## Matched server profiles
 
 All profiles use the same target weights, one sequence, CUDA target attention,
-CPU MoE and disabled context shifting. The `-mtp` controls add the same MTP
+CPU MoE and disabled context shifting. The benchmark profiles start without
+startup warmup, recurrent prompt checkpoints or serialized prompt-cache reuse. The `-mtp` controls add the same MTP
 sidecar and depth-two GPU draft KV used by ACO. `--kv-router qsa` selects the
 Qwen4 layer-local router. The target uses a write-through Turbo4 host archive
 and a rolling GPU hot ring. At 1M the archive stores 5,280 MiB of target KV and

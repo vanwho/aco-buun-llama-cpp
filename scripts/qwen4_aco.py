@@ -88,7 +88,8 @@ def launch_args(profile: str, model_dir: Path, binary: str, port: int,
     model = str(model_dir / ARTIFACTS[0])
     common = [binary, "-m", model, "-ngl", "999", "--cpu-moe", "--moe-cache", expert_cache,
               "--no-repack", "--fit", "off", "-fa", "on", "-np", "1", "-b", "1024", "-ub", str(ubatch),
-              "--no-context-shift", "-c", str(CONTEXT), "--host", "127.0.0.1",
+              "--no-context-shift", "--ctx-checkpoints", "0", "--cache-ram", "0", "--no-warmup",
+              "-c", str(CONTEXT), "--host", "127.0.0.1",
               "--port", str(port), "--alias", "qwen4-aco"]
     mtp = ["-md", str(model_dir / MTP_FILE), "-ctkd", "turbo4", "-ctvd", "turbo4",
            "--spec-type", "draft-mtp", "--spec-draft-kv-device", "gpu", "--spec-draft-n-max", "2"]
