@@ -1168,7 +1168,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa_hot(ggml_tensor * write_idxs
         const uint32_t slot = uint32_t(batch.pos[i]) % rows;
         writes[i] = slot;
         const auto & old = mem->qsa_hot_slots[slot];
-        if (old.cell < hot_map->ne[1]) {
+        if (old.cell < hot_map->ne[1] && map[old.cell] == float(slot + 1)) {
             map[old.cell] = 0.0f;
         }
     }

@@ -1418,17 +1418,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
         archive_ids = hot_ids;
         archive_live = hot_live;
     }
-    ggml_tensor * k_sel = encoded ? ggml_get_rows_encoded(ctx0, k_cells, archive_ids) : ggml_get_rows(ctx0, k_cells, archive_ids);
-    ggml_tensor * v_sel = encoded ? ggml_get_rows_encoded(ctx0, v_cells, archive_ids) : ggml_get_rows(ctx0, v_cells, archive_ids);
     const bool mixed = hot_ids && !inp_kpool->all_hot;
+    ggml_backend_t archive_backend = nullptr;
     if (mixed) {
         // Keep the full archive on its CPU backend. Only packed selected rows
         // cross the backend boundary, and dead entries carry no softmax mass.
         const int cpu_index = ggml_backend_sched_get_n_backends(sched) - 1;
-        ggml_backend_t cpu = ggml_backend_sched_get_backend(sched, cpu_index);
-        GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(cpu)) == GGML_BACKEND_DEVICE_TYPE_CPU);
-        ggml_backend_sched_set_tensor_backend(sched, k_sel, cpu);
-        ggml_backend_sched_set_tensor_backend(sched, v_sel, cpu);
+        archive_backend = ggml_backend_sched_get_backend(sched, cpu_index);
+        GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(archive_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (std::getenv("LLAMA_QSA_TRACE_COLD") != nullptr) {
+            archive_ids = ggml_map_custom3_inplace(ctx0, archive_ids, k_cells, v_cells,
+                [](ggml_tensor *, const ggml_tensor * ids, const ggml_tensor * k, const ggml_tensor * v, int, int, void *) {
+                    const auto * rows = static_cast<const int32_t *>(ids->data);
+                    const size_t count = ggml_nelements(ids);
+                    const size_t selected = std::count_if(rows, rows + count, [](int32_t row) { return row >= 0; });
+                    const size_t row_bytes = k->nb[1] + v->nb[1];
+                    LLAMA_LOG_INFO("QSA host gather: cold_selected_rows=%zu cold_read_bytes=%zu cold_packed_bytes=%zu\n",
+                        selected, selected * row_bytes, count * row_bytes);
+                }, 1, nullptr);
+            ggml_backend_sched_set_tensor_backend(sched, archive_ids, archive_backend);
+        }
+    }
+    ggml_tensor * k_sel = encoded ? ggml_get_rows_encoded(ctx0, k_cells, archive_ids) : ggml_get_rows(ctx0, k_cells, archive_ids);
+    ggml_tensor * v_sel = encoded ? ggml_get_rows_encoded(ctx0, v_cells, archive_ids) : ggml_get_rows(ctx0, v_cells, archive_ids);
+    if (archive_backend) {
+        ggml_backend_sched_set_tensor_backend(sched, k_sel, archive_backend);
+        ggml_backend_sched_set_tensor_backend(sched, v_sel, archive_backend);
     }
 
     k_sel = ggml_reshape_4d(ctx0, k_sel, k_all->ne[0], k_all->ne[1], width, n_q);
