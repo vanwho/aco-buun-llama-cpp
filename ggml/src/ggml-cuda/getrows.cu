@@ -591,7 +591,8 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     cudaStream_t stream = ctx.stream();
     if (dst->type == GGML_TYPE_TURBO4_0 && src0->type == dst->type) {
-        GGML_ASSERT(src1->type == GGML_TYPE_I32 && src1->ne[0] > 0 && src1->ne[1] > 0);
+        GGML_ASSERT(src1->type == GGML_TYPE_I32 && src1->ne[0] > 0 && src1->ne[1] > 0 &&
+                    src1->ne[0] <= UINT32_MAX && src1->ne[1] <= UINT32_MAX);
         GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type) && src1->nb[0] == sizeof(int32_t));
         const uint64_t count = uint64_t(ggml_nelements(src1));
         const uint32_t blocks = uint32_t(std::min<uint64_t>(count, 65535));
