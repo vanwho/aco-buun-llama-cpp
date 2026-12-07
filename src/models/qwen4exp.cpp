@@ -1154,22 +1154,37 @@ llama_model_qwen4exp::graph::qsa_selection llama_model_qwen4exp::graph::build_qs
         storage_width *= 2;
     }
     keys = ggml_reshape_3d(ctx0, keys, storage_width, 1, n_tokens);
-    ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, keys, inp_kpool->k_idxs, il));
+    ggml_backend_t raw_backend = nullptr;
+    if (mctx_hyb->uses_qsa_host_raw()) {
+        raw_backend = ggml_backend_sched_get_backend(sched, ggml_backend_sched_get_n_backends(sched) - 1);
+        GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(raw_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU);
+    }
+    auto on_raw_backend = [&](ggml_tensor * tensor) {
+        if (raw_backend) {
+            ggml_backend_sched_set_tensor_backend(sched, tensor, raw_backend);
+        }
+        return tensor;
+    };
+    ggml_build_forward_expand(gf, on_raw_backend(mctx_idx->cpy_k(ctx0, keys, inp_kpool->k_idxs, il)));
 
     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
 
     // pool only the blocks this ubatch completes or regroups
     ggml_tensor * rows = kpool_cache.gather_key_gate(ggml_reshape_1d(ctx0, inp_kpool->new_pool_idxs, kpool*n_new));
+    // A forced host gather prevents the scheduler from mirroring the complete
+    // raw table. Reduce on the host as well, so only one row per rebuilt pool
+    // crosses to the layer device for normalization, RoPE and representative storage.
+    on_raw_backend(rows);
     rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
 
     // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
     ggml_tensor * pooled_new = nullptr;
     for (int64_t i = 0; i < kpool; ++i) {
         ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        pooled_new = on_raw_backend(pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice));
     }
-    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+    pooled_new = on_raw_backend(ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool));
     pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
 
     pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);

@@ -101,6 +101,10 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             n_seq_max == 1 && model.hparams.indexer_kpool == 4 &&
             model.hparams.indexer_kpool_by_order && !vbr.dynamic;
     }()),
+    qsa_host_raw([&] {
+        const char * enabled = std::getenv("LLAMA_QWEN4_QSA_HOST_RAW");
+        return qsa_hot_rows != 0 && compact_index && enabled != nullptr && std::strcmp(enabled, "1") == 0;
+    }()),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
         std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
@@ -121,7 +125,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         // QSA index keys come from a separate learned projection and are consumed by ordinary
         // selection matmuls. They are fixed F16 state, never attention Turbo/VBR storage.
         return new llama_kv_cache(
-            model, hparams_idx, GGML_TYPE_F16, GGML_TYPE_F16, v_trans, offload, unified,
+            model, hparams_idx, GGML_TYPE_F16, GGML_TYPE_F16, v_trans, offload && !qsa_host_raw, unified,
             kv_size, n_seq_max, n_pad, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {
@@ -188,8 +192,9 @@ void llama_memory_hybrid_idx::init_compact_index(
         if (!filter_idx(il)) {
             continue;
         }
-        auto * raw = mem_idx->get_k_storage(il);
-        auto buft = ggml_backend_buffer_get_type(raw->buffer);
+        auto buft = qsa_host_raw
+                ? ggml_backend_dev_buffer_type(model.dev_layer(il))
+                : ggml_backend_buffer_get_type(mem_idx->get_k_storage(il)->buffer);
         if (ggml_backend_buft_is_meta(buft)) {
             throw std::runtime_error("compact Qwen4 index does not support tensor split");
         }
@@ -1188,6 +1193,10 @@ const llama_kv_cache_context * llama_memory_hybrid_idx_context::get_idx() const 
 
 bool llama_memory_hybrid_idx_context::uses_compact_index() const {
     return mem != nullptr && mem->compact_index;
+}
+
+bool llama_memory_hybrid_idx_context::uses_qsa_host_raw() const {
+    return mem != nullptr && mem->qsa_host_raw;
 }
 
 llama_memory_hybrid_idx_context::kpool_access::kpool_access(

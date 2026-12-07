@@ -132,6 +132,7 @@ private:
     llama_hparams hparams_idx;
 
     const bool compact_index;
+    const bool qsa_host_raw;
     const std::unique_ptr<llama_kv_cache> mem_idx;
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> compact_pool_buffers;
     std::vector<ggml_tensor *> compact_pool_layers;
@@ -218,6 +219,7 @@ public:
     void set_input_qsa_hot(ggml_tensor * write_idxs, ggml_tensor * hot_map) const;
 
     bool uses_compact_index() const;
+    bool uses_qsa_host_raw() const;
     uint32_t get_n_kpool() const;
     uint32_t get_n_kpool_new(uint32_t reserve_tokens = 0) const;
     bool get_kpool_partial_share() const; // whether pools of different sequences overlap, see kpool_state
