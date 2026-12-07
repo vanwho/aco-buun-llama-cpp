@@ -97,7 +97,7 @@ decoding remains lossless; an omitted draft token can reduce acceptance but does
 not restrict the target's output vocabulary or sampling distribution.
 
 ```bash
-llama-server -m Qwen3.8-27B.gguf -md mtp-Qwen3.8-27B.gguf \
+llama-server -m <target-model.gguf> -md <mtp-model.gguf> \
     --spec-type draft-mtp --spec-mtp-vocab-size 32768
 ```
 
@@ -116,8 +116,8 @@ remain loaded for the lifetime of the sidecar. A shared sidecar therefore cannot
 loaded as a standalone target, and mismatched target tensor shapes are rejected.
 
 ```bash
-llama-server -m Qwen3.8-Flash-Next.gguf \
-    -md mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
+llama-server -m <target-model.gguf> \
+    -md <shared-mtp-model.gguf> \
     --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-p-min 0
 ```
 

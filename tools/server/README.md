@@ -38,6 +38,25 @@ Media prompts and aLoRA invocation boundaries remain typed live-only fallbacks. 
 full matrix is in
 [docs/vbr.md](../../docs/vbr.md#automatic-host-cache-support-matrix).
 
+## Attention-Aware Context Offloading (ACO)
+
+Use ACO to serve Qwen3.8-27B with a long context on one CUDA GPU. The
+`selective` pager stores sealed Turbo4 KV pages in system RAM and runs attention
+on the GPU. At the start of a turn, `probe-rerank` ranks historical pages for
+the incoming request. The server promotes selected cold pages, protects the
+instruction prefix and recent tool context, and holds the selected history
+stable through generation and MTP verification. Clients use ordinary chat and
+tool messages.
+
+Set `-c` to the logical context length and `--kv-hot-pages` to the GPU
+target-cache cap. With 256-token pages, 256 hot pages hold 65,536 tokens. The
+RTX 4080 configurations use this hot set for both the native 256K context
+and the 1M YaRN profile. The default `--kv-pager off` selects dense attention.
+See the [ACO guide for build instructions, launch settings and results](../../docs/aco.md).
+
+Native MTP can use its own full-length GPU cache with either a paged target
+cache or ordinary CPU target KV. [Draft KV placement](../../docs/speculative.md#draft-kv-placement)
+
 ## Usage
 
 <!-- HELP_START -->
@@ -48,6 +67,22 @@ full matrix is in
 
 | Argument | Explanation |
 | -------- | ----------- |
+| `--kv-pager off\|observe\|selective\|exact` | experimental attention-aware KV pager mode (default: off)<br/>(env: LLAMA_KV_PAGER) |
+| `--kv-page-size N` | experimental pager logical page size in tokens (default: 256)<br/>(env: LLAMA_KV_PAGE_SIZE) |
+| `--kv-vram-budget SIZE\|auto` | experimental pager VRAM budget (default: auto)<br/>(env: LLAMA_KV_VRAM_BUDGET) |
+| `--kv-host-budget SIZE\|auto` | experimental pager host budget (default: auto)<br/>(env: LLAMA_KV_HOST_BUDGET) |
+| `--kv-safety-headroom SIZE\|auto` | experimental pager safety headroom (default: auto)<br/>(env: LLAMA_KV_SAFETY_HEADROOM) |
+| `--kv-pin-recent TOKENS\|auto` | experimental pager recent-token protection (default: auto)<br/>(env: LLAMA_KV_PIN_RECENT) |
+| `--kv-hotset-policy NAME` | experimental pager hot-page policy (default: attention)<br/>(env: LLAMA_KV_HOTSET_POLICY) |
+| `--kv-hot-pages N\|auto` | experimental pager hot-page upper bound (default: auto)<br/>(env: LLAMA_KV_HOT_PAGES) |
+| `--kv-router-top-k N` | experimental pager router top-k (default: 8)<br/>(env: LLAMA_KV_ROUTER_TOP_K) |
+| `--kv-router-explore N` | experimental pager router exploration count (default: 2)<br/>(env: LLAMA_KV_ROUTER_EXPLORE) |
+| `--kv-prefetch-depth N` | experimental pager prefetch depth (default: 2)<br/>(env: LLAMA_KV_PREFETCH_DEPTH) |
+| `--kv-telemetry-interval N` | page-mass telemetry token cadence (default: 4)<br/>(env: LLAMA_KV_TELEMETRY_INTERVAL) |
+| `--kv-telemetry-layer N` | page-mass telemetry attention layer (default: 0)<br/>(env: LLAMA_KV_TELEMETRY_LAYER) |
+| `--kv-telemetry-head-begin N` | first query head sampled by page-mass telemetry (default: 0)<br/>(env: LLAMA_KV_TELEMETRY_HEAD_BEGIN) |
+| `--kv-telemetry-head-count N` | query heads sampled by page-mass telemetry (0: all; default: 0)<br/>(env: LLAMA_KV_TELEMETRY_HEAD_COUNT) |
+| `--kv-pager-debug` | enable experimental pager diagnostics<br/>(env: LLAMA_KV_PAGER_DEBUG) |
 | `-h, --help, --usage` | print usage and exit |
 | `--version` | show version and build info |
 | `-cl, --cache-list` | show list of models in cache |
@@ -71,6 +106,7 @@ full matrix is in
 | `--keep N` | number of tokens to keep from the initial prompt (default: 0, -1 = all) |
 | `--swa-full` | use full-size SWA cache (default: false)<br/>[(more info)](https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)<br/>(env: LLAMA_ARG_SWA_FULL) |
 | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
+| `--no-fused-gdn` | disable fused Gated Delta Net kernels (use decomposed ops instead) |
 | `--perf, --no-perf` | whether to enable internal libllama performance timings (default: false)<br/>(env: LLAMA_ARG_PERF) |
 | `-e, --escape, --no-escape` | whether to process escapes sequences (\n, \r, \t, \', \", \\) (default: true) |
 | `--rope-scaling {none,linear,yarn}` | RoPE frequency scaling method, defaults to linear unless specified by the model<br/>(env: LLAMA_ARG_ROPE_SCALING_TYPE) |
@@ -85,21 +121,28 @@ full matrix is in
 | `-kvo, --kv-offload, -nkvo, --no-kv-offload` | whether to enable KV cache offloading (default: enabled)<br/>(env: LLAMA_ARG_KV_OFFLOAD) |
 | `--repack, -nr, --no-repack` | whether to enable weight repacking (default: enabled)<br/>(env: LLAMA_ARG_REPACK) |
 | `--no-host` | bypass host buffer allowing extra buffers to be used<br/>(env: LLAMA_ARG_NO_HOST) |
-| `-ctk, --cache-type-k TYPE` | KV cache data type for K<br/>allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1, turbo tiers, vbr<br/>(default: dynamic VBR with an implicit t4 floor; explicit `vbr` without `--vbr-floor` opens the ladder to t1, see [docs/vbr.md](../../docs/vbr.md))<br/>(env: LLAMA_ARG_CACHE_TYPE_K) |
-| `-ctv, --cache-type-v TYPE` | KV cache data type for V<br/>allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1, turbo tiers, vbr<br/>(default: dynamic VBR with an implicit t4 floor; explicit `vbr` without `--vbr-floor` opens the ladder to t1)<br/>(env: LLAMA_ARG_CACHE_TYPE_V) |
-| `--vbr-entry TIER` | dynamic VBR entry tier: f16 (default), t8, t4, t3, t2, or t1. Lower entries explicitly trade quality for bandwidth<br/>(env: LLAMA_ARG_VBR_ENTRY) |
-| `--vbr-floor BITS` | aggregate dynamic-VBR quality floor; accepts a tier alias or literal bits/value<br/>(env: LLAMA_ARG_VBR_MIN_BITS) |
-| `--vbr-vram SIZE` | KV VRAM budget; default auto derives it from remaining VRAM<br/>(env: LLAMA_ARG_VBR_VRAM_BUDGET) |
+| `-ct, --cache-type TYPE` | KV cache data type for both K and V (shorthand for -ctk TYPE -ctv TYPE; a later<br/>-ctk/-ctv overrides its side)<br/>allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1, turbo2, turbo3, turbo4, turbo8, turbo3_tcq, turbo2_tcq, turbo1_tcq, vbr<br/>(default: vbr with implicit t4 floor)<br/>(env: LLAMA_ARG_CACHE_TYPE) |
+| `-ctk, --cache-type-k TYPE` | KV cache data type for K<br/>allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1, turbo2, turbo3, turbo4, turbo8, turbo3_tcq, turbo2_tcq, turbo1_tcq, vbr<br/>(default: vbr (implicit t4 floor))<br/>(env: LLAMA_ARG_CACHE_TYPE_K) |
+| `-ctv, --cache-type-v TYPE` | KV cache data type for V<br/>allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1, turbo2, turbo3, turbo4, turbo8, turbo3_tcq, turbo2_tcq, turbo1_tcq, vbr<br/>(default: vbr (implicit t4 floor))<br/>(env: LLAMA_ARG_CACHE_TYPE_V) |
+| `--vbr-bits, --vbr-budget VALUE` | VBR target budget: dynamic/auto = runtime degrade controller (starts at --vbr-entry, F16 by default, and degrades down the measured price order as the KV VRAM budget fills; see --vbr-vram/--vbr-floor); or a fixed tier f16, 8/t8, 4/t4, 3/t3, 2/t2, 1/t1; or numeric bits/value with --vbr-policy (default: dynamic when cache type is vbr)<br/>(env: LLAMA_ARG_VBR_BUDGET) |
+| `--vbr-entry TIER` | dynamic VBR entry tier: f16 (quality-first default), t8, t4, t3, t2, or t1. Starting below F16 is an explicit quality-for-bandwidth trade; tensors still degrade toward --vbr-floor as the KV VRAM budget fills<br/>(env: LLAMA_ARG_VBR_ENTRY) |
+| `--vbr-floor, --vbr-min-bits BITS` | aggregate VBR bits/value floor; accepts decimal bits or tier aliases f16, t8, t4, t3, t2, t1. Dynamic mode enforces it LITERALLY: the degrade order stops at the last step whose aggregate stays at or above the floor (e.g. 4.25 = t4 layout with a few units held a tier higher), and the advertised context capacity is computed at this floor (implicit VBR default: t4 = 4.125; explicit -ct vbr without this flag: t1 = 1.25)<br/>(env: LLAMA_ARG_VBR_MIN_BITS) |
+| `--vbr-vram, --vbr-vram-budget SIZE` | VBR KV VRAM budget: auto = remaining VRAM after model/overhead (resolved by the fit pass; in dynamic mode this arms the runtime degrade controller and, when -c is unset, advertises n_ctx = the budget's capacity at the --vbr-floor tier), or an explicit size like 24G, 24576M, or bytes (default: auto)<br/>(env: LLAMA_ARG_VBR_VRAM_BUDGET) |
+| `--vbr-policy PATH` | VBR runtime policy ladder JSON or directory; selects the lowest-KLD measured schedule that fits the requested VBR budget/floor (default: auto via VBR_POLICY_LADDER)<br/>(env: LLAMA_ARG_VBR_POLICY) |
 | `-dt, --defrag-thold N` | KV cache defragmentation threshold (DEPRECATED)<br/>(env: LLAMA_ARG_DEFRAG_THOLD) |
 | `--rpc SERVERS` | comma-separated list of RPC servers (host:port)<br/>(env: LLAMA_ARG_RPC) |
 | `-lm, --load-mode MODE` | model loading mode (default: auto)<br/>- auto: mmap, unless a device does not support it<br/>- none: no special loading mode<br/>- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)<br/>- mlock: force system to keep model in RAM rather than swapping or compressing<br/>- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing<br/>- dio: use DirectIO if available<br/><br/>(env: LLAMA_ARG_LOAD_MODE) |
 | `-lzm, --lazy-mode MODE` | on-demand reading of certain tensors, for example per-layer embeddings (default: auto)<br/>- on: read the rows of such tensors from disk on demand instead of keeping them resident (requires mmap)<br/>- auto: on, but only for tensors larger than 4 GiB<br/>- off: always keep them resident<br/>(env: LLAMA_ARG_LAZY_MODE) |
+| `--mmap-prefetch MODE` | bulk mmap prefetch policy (default: auto)<br/>- auto: prefetch only when the mapped model comfortably fits available system RAM<br/>- on: preserve eager whole-model prefetch<br/>- off: rely on normal sequential readahead and demand paging<br/>(env: LLAMA_ARG_MMAP_PREFETCH) |
 | `--numa TYPE` | attempt optimizations that help on some NUMA systems<br/>- auto: experts when the usable CPUs span more than one node, otherwise disabled (default)<br/>- disabled: no NUMA handling<br/>- distribute: spread execution evenly over all nodes<br/>- isolate: only spawn threads on CPUs on the node that execution started on<br/>- numactl: use the CPU map provided by numactl<br/>- experts: spread every expert of mapped MoE weights across all nodes; each node's<br/>  threads work on their local share first (threads stay unpinned)<br/>if run without this previously, it is recommended to drop the system page cache before using this<br/>see https://github.com/ggml-org/llama.cpp/issues/1437<br/>(env: LLAMA_ARG_NUMA) |
 | `-dev, --device <dev1,dev2,..>` | comma-separated list of devices to use for offloading (none = don't offload)<br/>use --list-devices to see a list of available devices<br/>(env: LLAMA_ARG_DEVICE) |
 | `--list-devices` | print list of available devices and exit |
 | `-ot, --override-tensor <tensor name pattern>=<buffer type>,...` | override tensor buffer type<br/>(env: LLAMA_ARG_OVERRIDE_TENSOR) |
 | `-cmoe, --cpu-moe` | keep all Mixture of Experts (MoE) weights in the CPU<br/>(env: LLAMA_ARG_CPU_MOE) |
 | `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the first N layers in the CPU<br/>(env: LLAMA_ARG_N_CPU_MOE) |
+| `--moe-cache MODE` | adaptively cache the hottest CPU-resident MoE experts in spare VRAM (default: auto; auto = preserve weight repacking; on = automatic budget without weight repacking; soft = try spare VRAM first, evict experts only as needed; off/0 = disabled; N = VRAM budget in MiB per device without weight repacking)<br/>(env: LLAMA_ARG_MOE_CACHE) |
+| `--moe-cache-profile, --no-moe-cache-profile` | persist a versioned per-model expert heatmap in the llama.cpp cache directory and use it for bounded expert prewarming (default: enabled)<br/>(env: LLAMA_ARG_MOE_CACHE_PROFILE) |
+| `--moe-cache-expert-parallel N` | split cached MoE expert rows across devices (default: 0 = disabled; auto = provider policy; N = device fanout)<br/>(env: LLAMA_ARG_MOE_CACHE_EXPERT_PARALLEL) |
 | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
 | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
 | `-sm, --split-mode {none,layer,row,tensor}` | how to split the model across multiple GPUs, one of:<br/>- none: use one GPU only<br/>- layer (default): split layers and KV across GPUs (pipelined)<br/>- row: split weight across GPUs by rows (parallelized)<br/>- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)<br/>(env: LLAMA_ARG_SPLIT_MODE) |
@@ -186,20 +229,25 @@ full matrix is in
 | `-cms, --checkpoint-min-step N` | minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
+| `--logits-all, --no-logits-all` | reserve logits buffer for all tokens in the batch, not just the last token per sequence (default: true)<br/>disable to save VRAM on big-vocab models when per-token logits are not needed (e.g. chat/completion workloads)<br/>(env: LLAMA_ARG_LOGITS_ALL) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
 | `--vbr-prompt-cache, --no-vbr-prompt-cache` | publish idle dynamic-VBR slots as projected prompt-cache artifacts (default: automatic for supported dynamic VBR when cache-ram is nonzero)<br/>(env: LLAMA_ARG_VBR_PROMPT_CACHE) |
+| `--vbr-anchor-cache-mib N` | set the optional VBR quality-anchor cache size in MiB (default: 0, 0 - compact only; requires --vbr-prompt-cache)<br/>(env: LLAMA_ARG_VBR_ANCHOR_CACHE_MIB) |
 | `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
 | `-r, --reverse-prompt PROMPT` | halt generation at PROMPT, return control in interactive mode |
 | `-sp, --special` | special tokens output enabled (default: false) |
 | `--warmup, --no-warmup` | whether to perform warmup with an empty run (default: enabled) |
 | `--spm-infill` | use Suffix/Prefix/Middle pattern for infill (instead of Prefix/Suffix/Middle) as some models prefer this. (default: disabled) |
 | `--pooling {none,mean,cls,last,rank}` | pooling type for embeddings, use model default if unspecified<br/>(env: LLAMA_ARG_POOLING) |
+| `--vbr-reclaim-floor BPV` | dynamic VBR (server): clear idle slots' KV caches before a degrade wave would land the aggregate below this bits/value (default: 8.125 = protect the near-lossless f16/t8 band; 0 = never reclaim; 16 = reclaim before any degrade)<br/>(env: LLAMA_ARG_VBR_RECLAIM_FLOOR) |
+| `--vbr-reset-keep-frac FRAC` | dynamic VBR (server): when a degraded conversation would reuse less than FRAC of its prompt as cached prefix, drop the prefix so the lossless empty-cache reset restores the entry tier for the full re-prefill (default: 0.25; 0 disables)<br/>(env: LLAMA_ARG_VBR_RESET_KEEP_FRAC) |
 | `-np, --parallel N` | number of server slots (default: -1, -1 = auto)<br/>(env: LLAMA_ARG_N_PARALLEL) |
 | `-cb, --cont-batching, -nocb, --no-cont-batching` | whether to enable continuous batching (a.k.a dynamic batching) (default: enabled)<br/>(env: LLAMA_ARG_CONT_BATCHING) |
 | `-mm, --mmproj FILE` | path to a multimodal projector file. see tools/mtmd/README.md<br/>note: if -hf is used, this argument can be omitted<br/>(env: LLAMA_ARG_MMPROJ) |
 | `-mmu, --mmproj-url URL` | URL to a multimodal projector file. see tools/mtmd/README.md<br/>(env: LLAMA_ARG_MMPROJ_URL) |
 | `--mmproj-auto, --no-mmproj, --no-mmproj-auto` | whether to use multimodal projector file (if available), useful when using -hf (default: enabled)<br/>(env: LLAMA_ARG_MMPROJ_AUTO) |
 | `--mmproj-offload, --no-mmproj-offload` | whether to enable GPU offloading for multimodal projector (default: enabled)<br/>(env: LLAMA_ARG_MMPROJ_OFFLOAD) |
+| `--mmproj-gpu-swap` | temporarily swap a reloadable speculative context (MTP or external DFlash) out of VRAM to run mmproj on GPU, then restore it<br/>(useful when the speculative context and mmproj don't fit in VRAM simultaneously) |
 | `-mmdev, --mmproj-device DEVICE` | device to use for multimodal projector (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices<br/>(env: MTMD_BACKEND_DEVICE) |
 | `--image-min-tokens N` | minimum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model)<br/>(env: LLAMA_ARG_IMAGE_MIN_TOKENS) |
 | `--image-max-tokens N` | maximum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model)<br/>(env: LLAMA_ARG_IMAGE_MAX_TOKENS) |
@@ -243,9 +291,15 @@ full matrix is in
 | `--metrics` | enable prometheus compatible metrics endpoint (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_METRICS) |
 | `--props` | enable changing global properties via POST /props (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_PROPS) |
 | `--slots, --no-slots` | expose slots monitoring endpoint (default: enabled)<br/>(env: LLAMA_ARG_ENDPOINT_SLOTS) |
-| `--cache-plan-preflight` | expose trusted-local `POST /cache/plan` point-in-time previews (default: disabled)<br/>(env: LLAMA_ARG_CACHE_PLAN_PREFLIGHT) |
-| `--cache-control-api` | expose the trusted-local holder/family/lease control routes and enable their required cache-lifecycle authority (default: disabled)<br/>(env: LLAMA_ARG_CACHE_CONTROL_API) |
+| `--cache-debug` | emit one shadow cache-plan decision record per request as a JSON log line and expose the last record in /slots (default: disabled)<br/>(env: LLAMA_ARG_CACHE_DEBUG) |
+| `--cache-plan-preflight` | expose trusted-local POST /cache/plan previews (default: disabled)<br/>(env: LLAMA_ARG_CACHE_PLAN_PREFLIGHT) |
+| `--cache-control-api` | expose trusted-local cache-control routes and enable their required cache-lifecycle authority (default: disabled)<br/>(env: LLAMA_ARG_CACHE_CONTROL_API) |
+| `--cache-plan-authority LEVEL` | set cache-plan authority at LEVEL: off, by_id, similarity, route_home, or lru (non-off levels remain observation-only; default: off)<br/>(env: LLAMA_ARG_CACHE_PLAN_AUTHORITY) |
+| `--cache-lifecycle` | explicitly enable cache-lifecycle authority (accounting-gated admission); it is enabled automatically with the prompt cache, independent of --cache-debug (explicit default: disabled)<br/>(env: LLAMA_ARG_CACHE_LIFECYCLE) |
 | `--slot-save-path PATH` | path to save slot kv cache (default: disabled) |
+| `--cache-receipt` | attach a cache receipt (keyed chained block-hash divergence hint) to responses (default: disabled)<br/>(env: LLAMA_ARG_CACHE_RECEIPT) |
+| `--cache-receipt-key KEY` | per-session/tenant comparison key for the cache-receipt chain (required unless --cache-receipt-unkeyed-debug)<br/>(env: LLAMA_ARG_CACHE_RECEIPT_KEY) |
+| `--cache-receipt-unkeyed-debug` | allow an UNKEYED cache-receipt chain (trusted local/debug only; leaks prompt-content comparability) |
 | `--resume` | keep the slots' conversations across restarts and sleep: their KV state is saved at shutdown and restored at startup (default: disabled)<br/>(env: LLAMA_ARG_RESUME) |
 | `--resume-path PATH` | directory of the --resume store (default: the llama.cpp cache directory)<br/>(env: LLAMA_ARG_RESUME_PATH) |
 | `--resume-no-host-cache` | --resume for the slots only: the conversations held in the host prompt cache are neither saved nor restored, which keeps shutdown fast. Implies --resume (default: disabled)<br/>(env: LLAMA_ARG_RESUME_NO_HOST_CACHE) |
@@ -282,6 +336,8 @@ full matrix is in
 | `--spec-draft-cpu-strict-batch, --cpu-strict-batch-draft <0\|1>` | Use strict CPU placement for draft model (default: --cpu-strict-draft) |
 | `--spec-draft-prio-batch, --prio-batch-draft N` | set draft process/thread priority : 0-normal, 1-medium, 2-high, 3-realtime (default: 0) |
 | `--spec-draft-poll-batch, --poll-batch-draft <0\|1>` | Use polling to wait for draft model work (default: --poll-draft) |
+| `--dflash-max-slots N` | max concurrent server slots with legacy DFlash state; shared draft-dflash/DSpark use every slot (default: 1)<br/>(env: LLAMA_ARG_DFLASH_MAX_SLOTS) |
+| `--spec-draft-temp, --draft-temp T` | drafter sampling temperature (default: match DFlash2 target, 0 = greedy)<br/>(env: LLAMA_ARG_SPEC_DRAFT_TEMP) |
 | `--spec-draft-override-tensor, -otd, --override-tensor-draft <tensor name pattern>=<buffer type>,...` | override tensor buffer type for draft model |
 | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
 | `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the first N layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
@@ -293,11 +349,12 @@ full matrix is in
 | `--spec-draft-p-split, --draft-p-split P` | speculative decoding split probability (default: 0.10)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_SPLIT) |
 | `--spec-draft-p-min, --draft-p-min P` | minimum speculative decoding probability (greedy) (default: 0.00)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_MIN) |
 | `--spec-draft-backend-sampling, --no-spec-draft-backend-sampling` | offload draft sampling to the backend (default: enabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING) |
+| `--spec-dspark-gpu-assist, --no-spec-dspark-gpu-assist` | place the lightweight DSpark tail on a GPU when the MoE cache is not disabled and the draft backbone is CPU-resident (default: enabled)<br/>(env: LLAMA_ARG_SPEC_DSPARK_GPU_ASSIST) |
 | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
 | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
-| `--spec-dspark-gpu-assist, --no-spec-dspark-gpu-assist` | place the lightweight DSpark tail on a GPU when the MoE cache is not disabled and the draft backbone is CPU-resident (default: enabled)<br/>(env: LLAMA_ARG_SPEC_DSPARK_GPU_ASSIST) |
-| `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
-| `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
+| `--spec-draft-model, -md, --model-draft, --draft-model FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
+| `--spec-draft-replace, --spec-replace TARGET DRAFT` | translate the string in TARGET into DRAFT if the draft model and main model are not compatible |
+| `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache,suffix,copyspec,recycle,dflash` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
 | `--spec-ngram-mod-n-min N` | minimum number of ngram tokens to use for ngram-based speculative decoding (default: 48) |
 | `--spec-ngram-mod-n-max N` | maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64) |
 | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |
@@ -310,8 +367,9 @@ full matrix is in
 | `--spec-ngram-map-k4v-size-n N` | ngram size N for ngram-map-k4v speculative decoding, length of lookup n-gram (default: 12) |
 | `--spec-ngram-map-k4v-size-m N` | ngram size M for ngram-map-k4v speculative decoding, length of draft m-gram (default: 48) |
 | `--spec-ngram-map-k4v-min-hits N` | minimum hits for ngram-map-k4v speculative decoding (default: 1) |
-| `--draft, --draft-n, --draft-max N` | the argument has been removed. use --spec-draft-n-max or --spec-ngram-mod-n-max<br/>(env: LLAMA_ARG_DRAFT_MAX) |
-| `--draft-min, --draft-n-min N` | the argument has been removed. use --spec-draft-n-min or --spec-ngram-mod-n-min<br/>(env: LLAMA_ARG_DRAFT_MIN) |
+| `--draft, --draft-n, --draft-max N` | (compat alias for --spec-draft-n-max) max draft tokens (default: 3)<br/>(env: LLAMA_ARG_DRAFT_MAX) |
+| `-cd, --ctx-size-draft N` | draft-model context size (default: 0, 0 = inherit the target's per-sequence capacity; native MTP -cd must match the target; implicit MTP uses unified KV; external drafters may use an independent value)<br/>(env: LLAMA_ARG_CTX_SIZE_DRAFT) |
+| `--draft-min, --draft-n-min N` | (compat alias for --spec-draft-n-min) min draft tokens (default: 0)<br/>(env: LLAMA_ARG_DRAFT_MIN) |
 | `--spec-ngram-size-n N` | the argument has been removed. use the respective --spec-ngram-*-size-n or --spec-ngram-mod-n-match |
 | `--spec-ngram-size-m N` | the argument has been removed. use the respective --spec-ngram-*-size-m |
 | `--spec-ngram-min-hits N` | the argument has been removed. use the respective --spec-ngram-*-min-hits |
@@ -327,6 +385,7 @@ full matrix is in
 | `--vision-gemma-4b-default` | use Gemma 3 4B QAT (note: can download weights from the internet) |
 | `--vision-gemma-12b-default` | use Gemma 3 12B QAT (note: can download weights from the internet) |
 | `--spec-default` | enable default speculative decoding config |
+| `--spec-dflash-default` | enable default DFlash speculative decoding config (requires -md); draft depth defaults to the drafter's block_size - 1 (override with --draft-max) |
 
 <!-- HELP_END -->
 
@@ -2478,3 +2537,22 @@ You can specify default preferences for the web UI using `--ui-config <JSON conf
 > **Note:** The old flags `--webui-config` and `--webui-config-file` are deprecated but still work as aliases.
 
 You may find available preferences in [settings-keys.ts](../ui/src/lib/constants/settings-keys.ts).
+
+### Selective KV ranking and diagnostic isolation
+
+Selective Turbo4 retrieval captures target queries on GPU at the final-user
+boundary, publishes a valid selected history and replays the query when that
+history changes. Historical selection is frozen during generation/MTP; the
+host is encoded KV storage, not a per-token CPU attention engine.
+
+The current mean-key selector preserves a span mean plus actual query-tail
+probes and scores probes independently; a page-mean shortlist is still an
+approximation, not exact attention mass. Exact encoded-key reranking is being
+validated separately. Do not interpret physical promotion as answer correctness.
+
+`LLAMA_KV_PAGER_DIAGNOSTIC_PAGE_MASS=1` explicitly enables the small direct-route
+page-mass observer when attention telemetry is also enabled. That observer
+uses auxiliary scratch and a different CUDA consumer. Leave it unset for
+ordinary inference and performance/MTP comparisons. Ordinary telemetry alone
+must not allocate that scratch or change the production attention consumer.
+Selector tracing observes candidates only; it must not change their scores.

@@ -6,6 +6,21 @@
 
 A research and development fork of [llama.cpp](https://github.com/ggml-org/llama.cpp), providing unique KV cache codecs, inference techniques, and bleeding edge features.
 
+### Attention-Aware Context Offloading (ACO)
+
+ACO runs Qwen3.8-27B with long conversations on a 16 GB RTX 4080. It keeps
+the active keys and values in VRAM, stores older pages in system RAM, and
+brings relevant pages back at turn boundaries. Attention and native
+multi-token prediction (MTP) run on the GPU.
+
+With a 64K-token hot cache and the IQ4_XS model, Python generation reached
+**79.69 tok/s around 64K occupancy**, compared with **80.70 tok/s** for
+all-GPU KV. At 256,001 occupied tokens, ACO delivered **8.5–8.9×** the decode
+speed of CPU KV offload across three prompts (best of three, MTP on).
+With IQ3_S weights and 4× YaRN, the same card hosted a **1,048,576-token
+context** and generated **46.6–54.1 tok/s** across the three prompt medians
+after filling 1,026,547 tokens. [Million-token benchmark article](https://github.com/vanwho/buun-llama-cpp/blob/4d3e2a0579f81a4b3718a429ac34049ca55d6424/.wiretail/execution/evidence/publication/aco-article.md) · [Server commands and option guide](docs/aco.md#launch)
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ## VBR — Variable Bit-Rate KV Cache
