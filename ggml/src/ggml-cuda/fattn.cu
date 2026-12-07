@@ -2757,6 +2757,16 @@ ggml_cuda_fattn_turbo4_paged_status ggml_cuda_flash_attn_ext_paged_turbo4(
             params.compact_row_lookup_capacity < row_capacity) {
         return ggml_cuda_fattn_turbo4_paged_status::invalid_argument;
     }
+    // QSA membership is currently implemented by the MMA consumer only.
+    // Fail closed rather than silently dropping the selection on another path.
+    if (params.qsa_pool_ids_device != nullptr &&
+            (params.qsa_pool_capacity == 0 ||
+             params.qsa_pool_query_stride_bytes % sizeof(uint32_t) != 0 ||
+             params.qsa_pool_query_stride_bytes / sizeof(uint32_t) < params.qsa_pool_capacity ||
+             params.reference_kernel || params.output == nullptr || params.page_mass != nullptr ||
+             params.split_kv_scratch != nullptr || params.write_partial_state || params.merge_partial_state)) {
+        return ggml_cuda_fattn_turbo4_paged_status::unsupported_shape;
+    }
     if (params.n_physical_pages == 0 ||
         !ggml_cuda_fattn_turbo4_page_table_valid(params.pages_host, active_page_count, active_row_count,
                                                  256, params.n_physical_pages)) {

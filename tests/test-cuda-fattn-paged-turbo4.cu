@@ -661,7 +661,8 @@ static std::vector<float> run_direct_contiguous_turbo4(
         uint32_t query_count,
         size_t row_bytes,
         size_t page_stride,
-        bool reference_kernel = false) {
+        bool reference_kernel = false,
+        const std::vector<uint32_t> * qsa_pools = nullptr) {
     constexpr uint32_t page_tokens = 256;
     const uint32_t n_pages = (n_rows + page_tokens - 1) / page_tokens;
     const uint32_t n_physical_pages = n_pages;
@@ -683,6 +684,12 @@ static std::vector<float> run_direct_contiguous_turbo4(
     ggml_cuda_fattn_turbo4_page * pages_device = nullptr;
     int64_t * native_positions_device = nullptr;
     int64_t * query_positions_device = nullptr;
+    uint32_t * qsa_pools_device = nullptr;
+    if (qsa_pools != nullptr) {
+        assert(!qsa_pools->empty() && qsa_pools->size() % query_count == 0);
+        cuda_check(cudaMalloc(&qsa_pools_device, qsa_pools->size() * sizeof(uint32_t)), "qsa pools allocation");
+        cuda_check(cudaMemcpy(qsa_pools_device, qsa_pools->data(), qsa_pools->size() * sizeof(uint32_t), cudaMemcpyHostToDevice), "qsa pools copy");
+    }
     cuda_check(cudaMalloc(&q_device, q_host.size() * sizeof(float)), "direct contiguous q allocation");
     cuda_check(cudaMalloc(&k_device, k_host.size()), "direct contiguous k allocation");
     cuda_check(cudaMalloc(&v_device, v_host.size()), "direct contiguous v allocation");
@@ -741,6 +748,11 @@ static std::vector<float> run_direct_contiguous_turbo4(
     params.scale = 1.0f / std::sqrt(256.0f);
     params.causal = true;
     params.reference_kernel = reference_kernel;
+    if (qsa_pools != nullptr) {
+        params.qsa_pool_ids_device = qsa_pools_device;
+        params.qsa_pool_capacity = qsa_pools->size() / query_count;
+        params.qsa_pool_query_stride_bytes = params.qsa_pool_capacity * sizeof(uint32_t);
+    }
     params.explicit_native_metadata = true;
     assert(ggml_cuda_flash_attn_ext_paged_turbo4(backend, params) ==
         ggml_cuda_fattn_turbo4_paged_status::ok);
@@ -750,6 +762,7 @@ static std::vector<float> run_direct_contiguous_turbo4(
     cuda_check(cudaMemcpy(output.data(), output_device, output.size() * sizeof(float), cudaMemcpyDeviceToHost),
         "direct contiguous output readback");
 
+    cudaFree(qsa_pools_device);
     cudaFree(query_positions_device);
     cudaFree(native_positions_device);
     cudaFree(pages_device);
@@ -987,6 +1000,28 @@ static void run_contiguous_turbo4_fused_parity(ggml_backend_t backend) {
                     assert(std::isfinite(fused[i]));
                     assert(std::isfinite(materialized[i]));
                     assert(std::fabs(fused[i] - materialized[i]) < 3.0e-3f);
+                }
+                if (n_rows == 257 && gqa_ratio == 1 && query_count == 3) {
+                    const std::vector<uint32_t> pools = { 0, 7, UINT32_MAX, 0, 13, UINT32_MAX, 0, 24, UINT32_MAX };
+                    std::vector<float> qsa_mask(size_t(n_rows) * query_count, -INFINITY);
+                    for (uint32_t query = 0; query < query_count; ++query) {
+                        const int64_t end = native_positions[n_rows - query_count + query];
+                        for (uint32_t row = 0; row < n_rows; ++row) {
+                            const int64_t pos = native_positions[row];
+                            const bool selected = pos / 4 == pools[query * 3] || pos / 4 == pools[query * 3 + 1];
+                            const bool tail = (end & 3) != 3 && pos / 4 == end / 4;
+                            if (pos <= end && (selected || tail)) qsa_mask[size_t(query) * n_rows + row] = 0.0f;
+                        }
+                    }
+                    std::vector<float> expected;
+                    time_dense_fa(backend, q_host, k_storage, v_storage, k_storage, v_storage,
+                        no_pages.data(), 0, n_rows, n_physical_pages, n_head_q, n_head_kv,
+                        page_stride, row_bytes, false, &qsa_mask, &expected, nullptr, true, true);
+                    const auto actual = run_direct_contiguous_turbo4(backend, q_host, k_storage, v_storage,
+                        native_positions, n_rows, n_head_q, query_count, row_bytes, page_stride, false, &pools);
+                    for (size_t i = 0; i < actual.size(); ++i) {
+                        assert(std::isfinite(actual[i]) && std::fabs(actual[i] - expected[i]) < 3.0e-3f);
+                    }
                 }
                 if (n_rows == 1024 && gqa_ratio == 1 &&
                         (query_count == 32 || query_count == 256)) {

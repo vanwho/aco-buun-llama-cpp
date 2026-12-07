@@ -42,6 +42,9 @@ struct ggml_cuda_fattn_mma_paged_turbo4_policy {
     const int64_t * native_positions;
     const uint8_t * native_mask;
     const int64_t * query_positions;
+    const uint32_t * qsa_pool_ids;
+    size_t qsa_pool_query_stride;
+    uint32_t qsa_pool_capacity;
     bool explicit_native_metadata;
     bool causal;
     const uint32_t * routing_selected_indices;
@@ -130,6 +133,24 @@ struct ggml_cuda_fattn_mma_paged_turbo4_policy {
         return false;
     }
 
+    __device__ __forceinline__ bool qsa_selected(const uint32_t query, const int64_t position) const {
+        if (qsa_pool_ids == nullptr) return true;
+        if (position < 0 || uint64_t(position) / 4 >= UINT32_MAX) return false;
+        const int64_t end = query_positions[query];
+        if (end < 0 || position > end) return false;
+        // A partial pool is always visible, independent of top-k scoring.
+        if ((end & 3) != 3 && position / 4 == end / 4) return true;
+        const uint32_t pool = uint32_t(position / 4);
+        const uint32_t * ids = (const uint32_t *) ((const char *) qsa_pool_ids +
+            size_t(query) * qsa_pool_query_stride);
+        uint32_t lo = 0, hi = qsa_pool_capacity;
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2;
+            if (ids[mid] < pool) lo = mid + 1; else hi = mid;
+        }
+        return lo < qsa_pool_capacity && ids[lo] == pool;
+    }
+
     __device__ __forceinline__ bool valid(const uint32_t query, const uint32_t compact_row,
             uint32_t & page_index, uint32_t & row) const {
         const uint32_t row_count = active_row_count != nullptr
@@ -146,7 +167,7 @@ struct ggml_cuda_fattn_mma_paged_turbo4_policy {
         if (explicit_native_metadata && native_mask != nullptr && native_mask[compact_row] == 0) {
             return false;
         }
-        return route_selected(query, page_index) &&
+        return route_selected(query, page_index) && qsa_selected(query, native_position) &&
             (!causal || native_position <= query_positions[query]);
     }
 
@@ -331,6 +352,9 @@ static bool ggml_cuda_flash_attn_ext_mma_turbo4_paged_case(
     policy.native_positions = params.native_positions_device;
     policy.native_mask = params.native_mask_device;
     policy.query_positions = params.query_positions_device;
+    policy.qsa_pool_ids = params.qsa_pool_ids_device;
+    policy.qsa_pool_query_stride = params.qsa_pool_query_stride_bytes;
+    policy.qsa_pool_capacity = params.qsa_pool_capacity;
     policy.explicit_native_metadata = params.explicit_native_metadata;
     policy.causal = params.causal;
     policy.routing_selected_indices = params.routing_selected_indices;

@@ -111,6 +111,13 @@ struct ggml_cuda_fattn_turbo4_paged_params {
     const int64_t * native_positions_device = nullptr;
     const uint8_t * native_mask_device = nullptr;
     const int64_t * query_positions_device = nullptr;
+    // Optional QSA membership. Each query owns a sorted, strictly increasing
+    // list of logical four-token pool IDs, padded with UINT32_MAX. The
+    // incomplete causal tail is included directly from query_positions.
+    // These describe logical positions, independently of physical page slots.
+    const uint32_t * qsa_pool_ids_device = nullptr;
+    size_t qsa_pool_query_stride_bytes = 0;
+    uint32_t qsa_pool_capacity = 0;
     float * page_mass = nullptr;
     size_t page_mass_head_stride_bytes = 0;
     size_t page_mass_query_stride_bytes = 0;
