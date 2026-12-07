@@ -458,6 +458,10 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
                 }
             };
 
+            // The generic scale pass also uses the Q_B field for the
+            // optional split Q bias, so older exports may carry this scale.
+            skip_scale(LLM_TENSOR_ATTN_Q_B, "scale");
+            skip_scale(LLM_TENSOR_ATTN_Q_B, "input_scale");
             for (llm_tensor tensor : { LLM_TENSOR_ATTN_QKV, LLM_TENSOR_ATTN_Q,
                     LLM_TENSOR_ATTN_K, LLM_TENSOR_ATTN_V, LLM_TENSOR_ATTN_OUT,
                     LLM_TENSOR_FFN_GATE_SHEXP, LLM_TENSOR_FFN_DOWN_SHEXP,
