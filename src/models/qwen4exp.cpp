@@ -1358,17 +1358,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
 
     // The ubatch lays each stream's queries contiguously, matching top_k's stream dimension.
     ggml_tensor * idx_stream = ggml_reshape_2d(ctx0, top_k, width*n_tps, n_stream);
-    ggml_tensor * k_sel = ggml_get_rows(ctx0, k_cells, idx_stream);
-    ggml_tensor * v_sel = ggml_get_rows(ctx0, v_cells, idx_stream);
+    const bool encoded = k_all->type == GGML_TYPE_TURBO4_0 && v_all->type == GGML_TYPE_TURBO4_0;
+    ggml_tensor * k_sel = encoded ? ggml_get_rows_encoded(ctx0, k_cells, idx_stream) : ggml_get_rows(ctx0, k_cells, idx_stream);
+    ggml_tensor * v_sel = encoded ? ggml_get_rows_encoded(ctx0, v_cells, idx_stream) : ggml_get_rows(ctx0, v_cells, idx_stream);
 
     k_sel = ggml_reshape_4d(ctx0, k_sel, k_all->ne[0], k_all->ne[1], width, n_q);
     v_sel = ggml_reshape_4d(ctx0, v_sel, v_all->ne[0], v_all->ne[1], width, n_q);
 
-    // GET_ROWS materializes a static Turbo cache as F32, but its K rows are still in the
-    // rotated storage domain. The ordinary F32 attention below cannot infer that provenance,
-    // so restore K to the original domain just as the non-gather Turbo attention kernels do.
-    // Dynamic VBR exposes reconstructed F16 K and therefore deliberately does not enter here.
-    if (ggml_is_turbo_kv_type(k_all->type)) {
+    // Turbo4 Flash Attention consumes the encoded storage domain directly.
+    // Other Turbo gathers materialize F32 and must undo the K storage rotation.
+    if (!encoded && ggml_is_turbo_kv_type(k_all->type)) {
         k_sel = ggml_turbo_wht(ctx0, k_sel, 1);
     }
 
