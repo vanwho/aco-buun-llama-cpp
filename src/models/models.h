@@ -2654,13 +2654,18 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int * sections,
                             int   il);
 
-        // dense self-attention over the cells the QSA mask keeps
+        struct qsa_selection {
+            ggml_tensor * mask = nullptr;
+            ggml_tensor * rows = nullptr;
+            ggml_tensor * live = nullptr;
+        };
+
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
-                    ggml_tensor * sel,
+            const qsa_selection & sel,
                         int64_t   n_sel,
                           float   kq_scale,
                             int   il);
@@ -2668,21 +2673,17 @@ struct llama_model_qwen4exp : public llama_model_base {
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
         ggml_tensor * build_qsa_gather(llm_graph_input_attn_kv * inp, ggml_tensor * q_cur,
-                                      float kq_scale, int il);
-        // Per-layer selection from final kpool scoring, consumed immediately
-        // by build_attn_qsa; dead slots are clamped and masked independently.
-        ggml_tensor * qsa_selected_idxs = nullptr;
-        ggml_tensor * qsa_selected_live = nullptr;
+                                      const qsa_selection & sel, float kq_scale, int il);
         ggml_tensor * qsa_mask_cells = nullptr;
 
-        // Final QSA additive mask includes the causal mask and distinct dead slots.
-        ggml_tensor * build_qsa_sel(
+        qsa_selection build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor * kq_mask,
                             int * sections,
+                           bool   gather,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(

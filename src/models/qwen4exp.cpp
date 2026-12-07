@@ -1099,13 +1099,14 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
-ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+llama_model_qwen4exp::graph::qsa_selection llama_model_qwen4exp::graph::build_qsa_sel(
         const llama_memory_hybrid_idx_context * mctx_hyb,
         llm_graph_input_kpool *                 inp_kpool,
         ggml_tensor *                           cur,
         ggml_tensor *                           inp_pos,
         ggml_tensor *                           kq_mask,
         int *                                   sections,
+        bool                                    gather,
         int                                     il) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
@@ -1158,7 +1159,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // cache cell fits. Early singleton-pool chunks can have fewer pools than
     // the padded KV watermark even though the budget already covers it all.
     if ((uint64_t) hparams.indexer_top_k + kpool - 1 >= inp_kpool->n_kv) {
-        return nullptr;
+        return {};
     }
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
@@ -1196,21 +1197,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     ggml_build_forward_expand(gf, sel_idx);
 
-    // TODO: figure out to reduce the large copmute buffer that this creates
-
-    // scatter zeros for the selected cells into an all -inf row, each dead slot into its own dump row n_kv + slot
-    // seeding from sel_idx ties the scatter storage lifetime to this layer
     const int64_t n_kv = inp_kpool->n_kv;
-
-    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, kq_mask->type, n_kv + n_sel, 1, 1, 1);
-    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
-    mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
-    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
-
-    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, kq_mask->type, n_sel, 1, 1, 1);
-    zeros = ggml_fill(ctx0, zeros, 0.0f);
-    zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
-    zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
 
     // live slots address disjoint cells, but padded pools and missing tail cells share the n_kv sentinel, and
     // top_k fills a short selection with invisible pools that can overlap the tail, so the scatter would write
@@ -1227,11 +1214,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n_tokens]
     }
 
-    // Gather uses legal cache indices even for dead slots; log(live) supplies
-    // -infinity separately, so padding cannot accidentally duplicate a live cell.
-    qsa_selected_idxs = ggml_cast(ctx0, ggml_clamp(ctx0,
-            ggml_cast(ctx0, sel_idx, GGML_TYPE_F32), 0.0f, (float) (n_kv - 1)), GGML_TYPE_I32);
-    qsa_selected_live = live;
+    if (gather) {
+        // Dead slots need a legal gather index. Their live bit supplies -infinity.
+        ggml_tensor * rows = ggml_cast(ctx0, ggml_clamp(ctx0,
+                ggml_cast(ctx0, sel_idx, GGML_TYPE_F32), 0.0f, (float) (n_kv - 1)), GGML_TYPE_I32);
+        return { nullptr, rows, live };
+    }
+
+    // Dense attention needs an additive mask over the full cache. Keep one
+    // scratch row per dead slot to ensure all scatter destinations are distinct.
+    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, kq_mask->type, n_kv + n_sel, 1, 1, 1);
+    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
+    mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
+    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
+    ggml_tensor * zeros = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, kq_mask->type, n_sel, 1, 1, 1), 0.0f);
+    zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
+    zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
 
     // dump rows n_kv + slot as a cumulative sum: the meta backend cannot split an arange, which has no source
     ggml_tensor * dump  = ggml_scale_bias(ctx0, ggml_cumsum(ctx0, ggml_fill(ctx0, live, 1.0f)), 1.0f, (float) (n_kv - 1));
@@ -1248,7 +1246,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     sel = ggml_add(ctx0, sel, kq_mask);
     cb(sel, "indexer_sel", il);
 
-    return sel;
+    return { sel, nullptr, nullptr };
 }
 
 // Dense GQA self-attention over the cells that the QSA mask keeps.
@@ -1257,7 +1255,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_tensor *             q_cur,
         ggml_tensor *             k_cur,
         ggml_tensor *             v_cur,
-        ggml_tensor *             sel,
+        const qsa_selection &    sel,
         int64_t                   n_sel,
         float                     kq_scale,
         int                       il) {
@@ -1290,11 +1288,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
-    // the selection mask already carries the causal mask
-    ggml_tensor * kq_mask = inp->get_kq_mask();
-    ggml_tensor * mask    = ggml_reshape_4d(ctx0, sel, kq_mask->ne[0], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]);
-    cb(mask, "kq_mask_qsa", il);
-
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
@@ -1304,10 +1297,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     if (head_padded) {
         q = ggml_pad(ctx0, q, k->ne[0] - original_head_dim, 0, 0, 0);
     }
-    const int64_t n_tps = mask->ne[1];
-    ggml_tensor * cur = cparams.flash_attn && 4*n_tps*n_sel < mctx_cur->get_n_kv()
-        ? build_qsa_gather(inp, q, kq_scale, il)
-        : build_attn_mha(q, k, v, nullptr, mask, nullptr, nullptr, n_sel, kq_scale, il);
+    ggml_tensor * cur;
+    if (sel.rows) {
+        cur = build_qsa_gather(inp, q, sel, kq_scale, il);
+    } else {
+        cb(sel.mask, "kq_mask_qsa", il);
+        cur = build_attn_mha(q, k, v, nullptr, sel.mask, nullptr, nullptr, n_sel, kq_scale, il);
+    }
     cb(cur, "kqv_out", il);
 
     // Preserve the attention owner's full inverse, including Turbo/VBR WHT
@@ -1329,15 +1325,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
         llm_graph_input_attn_kv * inp,
         ggml_tensor *             q_cur,
+        const qsa_selection &     sel,
         float                     kq_scale,
         int                       il) {
     const auto * mctx_cur = inp->mctx;
 
     const auto * kq = inp->get_kq_mask();
-    const int64_t width    = qsa_selected_idxs->ne[0];
+    const int64_t width    = sel.rows->ne[0];
     const int64_t n_tps    = kq->ne[1];
     const int64_t n_stream = kq->ne[3];
-    ggml_tensor * top_k = ggml_reshape_4d(ctx0, qsa_selected_idxs, width, n_tps, 1, n_stream);
+    ggml_tensor * top_k = ggml_reshape_4d(ctx0, sel.rows, width, n_tps, 1, n_stream);
     const int64_t n_q      = n_tps*n_stream;
 
     ggml_tensor * k_all = mctx_cur->get_k(ctx0, il);
@@ -1346,7 +1343,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
 
     // 0 for live slots, -inf for dead ones; expanded first so the K/V/mask gathers through attention stay one
     // closed interval that a backend can fuse
-    ggml_tensor * live_bias = ggml_log(ctx0, qsa_selected_live);
+    ggml_tensor * live_bias = ggml_log(ctx0, sel.live);
     ggml_build_forward_expand(gf, live_bias);
 
     // All heads belonging to a cell are adjacent, so each gather row is one complete cell.
@@ -1406,7 +1403,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool qsa = inp_kpool != nullptr &&
                      hparams.dsv4_compress_ratios[il] > 0;
 
-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
+    qsa_selection sel;
+    if (qsa) {
+        ggml_tensor * kq_mask = inp->get_kq_mask();
+        const bool gather = cparams.flash_attn && 4*kq_mask->ne[1]*inp_kpool->n_sel < inp->mctx->get_n_kv();
+        sel = build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, kq_mask, sections, gather, il);
+    }
 
     // Qwen3Next uses a single Q projection that outputs query + gate
     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s, model.layers[il].wq_in_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
@@ -1458,7 +1460,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    if (sel) {
+    if (sel.mask || sel.rows) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
     } else {
         const bool kv_only = il == (int) hparams.n_layer() && n_outputs == 0 &&
