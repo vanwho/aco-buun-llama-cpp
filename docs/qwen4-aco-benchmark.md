@@ -73,6 +73,22 @@ Compact checkpoints store raw index keys and a layout marker. They restore into
 the same compact mode, which rebuilds representatives from the restored raw
 keys. Older checkpoints use the native packed layout.
 
+With `LLAMA_QWEN4_QSA_HOST_RAW=1`, the paged target stores its raw index keys
+in host RAM. This moved 2,560 MiB from CUDA to host at 1M positions on the
+4080. The GPU still holds the 640 MiB pooled index and 330 MiB hot Turbo4 ring.
+Completed and rebuilt pools send their averaged keys to CUDA for normalization
+and RoPE. The draft retains its own GPU index and KV.
+
+```sh
+LLAMA_QWEN4_QSA_HOST_RAW=1 python3 scripts/qwen4_aco.py launch \
+  --profile aco-1m --model-dir /models/qwen4 --n-cpu-moe 26 \
+  --moe-cache 2048 --ubatch 64 --execute
+```
+
+This hardware control placed 14 target expert layers on CUDA. It generated
+eight tokens with GPU MTP at 1M configured positions. The cold-row parity
+regression also passed with host raw-key placement enabled.
+
 ## Prompt and empty-slot gate
 
 Generate a reproducible synthetic smoke or 1M gate prompt through the loaded
