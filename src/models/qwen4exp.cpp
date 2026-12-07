@@ -1441,7 +1441,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
         GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(archive_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU);
         if (std::getenv("LLAMA_QSA_TRACE_COLD") != nullptr) {
             archive_ids = ggml_map_custom3(ctx0, archive_ids, k_cells, v_cells,
-                [](ggml_tensor * dst, const ggml_tensor * ids, const ggml_tensor * k, const ggml_tensor * v, int, int, void *) {
+                [](ggml_tensor * dst, const ggml_tensor * ids, const ggml_tensor * k, const ggml_tensor * v, int ith, int, void *) {
+                    if (ith != 0) {
+                        return;
+                    }
                     const auto * rows = static_cast<const int32_t *>(ids->data);
                     const size_t count = ggml_nelements(ids);
                     std::copy_n(rows, count, static_cast<int32_t *>(dst->data));
