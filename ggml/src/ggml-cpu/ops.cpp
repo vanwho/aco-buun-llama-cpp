@@ -5474,11 +5474,37 @@ static void ggml_compute_forward_get_rows_f32(
     }
 }
 
+static void ggml_compute_forward_get_rows_encoded(
+        const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+    const ggml_tensor * ids = dst->src[1];
+    GGML_ASSERT(src->type == GGML_TYPE_TURBO4_0 && dst->type == src->type);
+    GGML_ASSERT(src->nb[0] == ggml_type_size(src->type) && ids->nb[0] == sizeof(int32_t));
+    const int64_t n = ggml_nelements(ids);
+    const size_t row_bytes = ggml_row_size(src->type, src->ne[0]);
+    for (int64_t i = params->ith; i < n; i += params->nth) {
+        const int64_t x = i % ids->ne[0];
+        const int64_t y = (i / ids->ne[0]) % ids->ne[1];
+        const int64_t z = i / (ids->ne[0] * ids->ne[1]);
+        const int32_t row = *(const int32_t *) ((const char *) ids->data + x*ids->nb[0] + y*ids->nb[1] + z*ids->nb[2]);
+        void * out = (char *) dst->data + x*dst->nb[1] + y*dst->nb[2] + z*dst->nb[3];
+        if (row < 0 || row >= src->ne[1]) {
+            memset(out, 0, row_bytes);
+        } else {
+            memcpy(out, (const char *) src->data + row*src->nb[1] + y*src->nb[2] + z*src->nb[3], row_bytes);
+        }
+    }
+}
+
 void ggml_compute_forward_get_rows(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
     const ggml_tensor * src0 = dst->src[0];
+    if (dst->type == GGML_TYPE_TURBO4_0 && src0->type == dst->type) {
+        ggml_compute_forward_get_rows_encoded(params, dst);
+        return;
+    }
 
     switch (src0->type) {
         case GGML_TYPE_Q1_0:

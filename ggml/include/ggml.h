@@ -1954,6 +1954,15 @@ extern "C" {
             struct ggml_tensor  * a,  // data
             struct ggml_tensor  * b); // row indices
 
+    // Turbo4-only byte-preserving variant of ggml_get_rows. The output has
+    // the same shape as ggml_get_rows and retains the encoded source type.
+    // Negative or out-of-range indices produce zero bytes; consumers must
+    // separately mask invalid selections when using the rows in attention.
+    GGML_API struct ggml_tensor * ggml_get_rows_encoded(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b);
+
     GGML_API struct ggml_tensor * ggml_get_rows_back(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,  // gradients of ggml_get_rows result

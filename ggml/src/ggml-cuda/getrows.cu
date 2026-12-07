@@ -566,11 +566,43 @@ void get_rows_cuda(
     }
 }
 
+static __global__ void k_get_rows_encoded(
+        const char * src, const char * ids, char * dst,
+        uint64_t count, uint32_t width, uint32_t streams,
+        int64_t source_rows, size_t row_bytes,
+        size_t src_row, size_t src_stream, size_t src_batch,
+        size_t ids_row, size_t ids_stream, size_t ids_batch,
+        size_t dst_row, size_t dst_stream, size_t dst_batch) {
+    for (uint64_t i = blockIdx.x; i < count; i += gridDim.x) {
+        const uint32_t x = i % width;
+        const uint32_t y = (i / width) % streams;
+        const uint64_t z = i / (uint64_t(width) * streams);
+        const int32_t row = *(const int32_t *) (ids + size_t(x)*ids_row + size_t(y)*ids_stream + size_t(z)*ids_batch);
+        const bool valid = row >= 0 && row < source_rows;
+        const char * in = valid ? src + size_t(row)*src_row + size_t(y)*src_stream + size_t(z)*src_batch : nullptr;
+        char * out = dst + size_t(x)*dst_row + size_t(y)*dst_stream + size_t(z)*dst_batch;
+        for (size_t byte = threadIdx.x; byte < row_bytes; byte += blockDim.x) out[byte] = valid ? in[byte] : 0;
+    }
+}
+
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
     cudaStream_t stream = ctx.stream();
+    if (dst->type == GGML_TYPE_TURBO4_0 && src0->type == dst->type) {
+        GGML_ASSERT(src1->type == GGML_TYPE_I32 && src1->ne[0] > 0 && src1->ne[1] > 0);
+        GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type) && src1->nb[0] == sizeof(int32_t));
+        const uint64_t count = uint64_t(ggml_nelements(src1));
+        const uint32_t blocks = uint32_t(std::min<uint64_t>(count, 65535));
+        k_get_rows_encoded<<<blocks, 128, 0, stream>>>(
+            (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+            count, uint32_t(src1->ne[0]), uint32_t(src1->ne[1]), src0->ne[1], ggml_row_size(src0->type, src0->ne[0]),
+            src0->nb[1], src0->nb[2], src0->nb[3], src1->nb[0], src1->nb[1], src1->nb[2],
+            dst->nb[1], dst->nb[2], dst->nb[3]);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS
 

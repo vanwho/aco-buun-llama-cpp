@@ -78,6 +78,45 @@ static void test_encoded_sparse_gather(cudaStream_t stream) {
     cudaFree(device_live); cudaFree(device_ids); cudaFree(device_output); cudaFree(device_source);
 }
 
+static void test_encoded_sparse_gather_graph(ggml_backend_t backend) {
+    ggml_init_params params = { 2u*1024u*1024u, nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    assert(ctx);
+    constexpr int64_t dim = 512, rows = 9, width = 5, streams = 2, batches = 2;
+    ggml_tensor * storage = ggml_new_tensor_4d(ctx, GGML_TYPE_TURBO4_0, dim, rows + 2, streams, batches);
+    ggml_tensor * src = ggml_view_4d(ctx, storage, dim, rows, streams, batches,
+        storage->nb[1], storage->nb[2], storage->nb[3], storage->nb[1]);
+    ggml_tensor * ids = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, width, streams, batches);
+    ggml_tensor * out = ggml_get_rows_encoded(ctx, src, ids);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    assert(ggml_backend_supports_op(backend, out));
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    assert(buffer);
+    const int32_t picks[20] = { 8, 2, -1, 0, 9, 1, 8, 1, 4, 3,
+                                0, 7, 3, -9, 4, 4, 2, 0, 8, 1 };
+    std::vector<uint8_t> source(ggml_nbytes(storage));
+    for (size_t i = 0; i < source.size(); ++i) source[i] = uint8_t((i*17 + 3) & 255);
+    ggml_backend_tensor_set(storage, source.data(), 0, source.size());
+    ggml_backend_tensor_set(ids, picks, 0, sizeof(picks));
+    assert(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    std::vector<uint8_t> actual(ggml_nbytes(out));
+    ggml_backend_tensor_get(out, actual.data(), 0, actual.size());
+    const size_t row_bytes = ggml_row_size(src->type, dim);
+    for (int z = 0; z < batches; ++z) for (int y = 0; y < streams; ++y) for (int x = 0; x < width; ++x) {
+        const int row = picks[(z*streams + y)*width + x];
+        const uint8_t * got = actual.data() + x*out->nb[1] + y*out->nb[2] + z*out->nb[3];
+        if (row < 0 || row >= rows) {
+            for (size_t i = 0; i < row_bytes; ++i) assert(got[i] == 0);
+        } else {
+            const uint8_t * expected = source.data() + storage->nb[1] + row*src->nb[1] + y*src->nb[2] + z*src->nb[3];
+            assert(std::memcmp(got, expected, row_bytes) == 0);
+        }
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+}
+
 static float time_paged_attention(
         ggml_backend_t backend,
         const ggml_cuda_fattn_turbo4_paged_params & params,
@@ -2173,6 +2212,7 @@ int main(int argc, char ** argv) {
     ggml_backend_t backend = ggml_backend_cuda_init(0);
     assert(backend != nullptr);
     test_encoded_sparse_gather(static_cast<ggml_backend_cuda_context *>(backend->context)->stream());
+    test_encoded_sparse_gather_graph(backend);
     if (run_encoded_only) {
         ggml_backend_free(backend);
         return 0;
