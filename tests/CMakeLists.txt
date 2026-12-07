@@ -1287,3 +1287,14 @@ if (TARGET ggml-cpu)
     endif()
     add_test(NAME test-ggml-get-rows-encoded COMMAND $<TARGET_FILE:test-ggml-get-rows-encoded>)
 endif()
+
+# Opt in explicitly because this test needs exclusive access to a CUDA GPU.
+if (GGML_CUDA AND LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND TARGET test-llama-archs)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if (Python3_Interpreter_FOUND)
+        add_test(NAME test-qwen4-qsa-cuda
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-qwen4-qsa-cuda.py
+                --server $<TARGET_FILE:llama-server> --fixture-generator $<TARGET_FILE:test-llama-archs>)
+        set_tests_properties(test-qwen4-qsa-cuda PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200 LABELS "cuda;integration")
+    endif()
+endif()
