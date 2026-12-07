@@ -11965,15 +11965,19 @@ private:
             auto resolved_dft = make_params_dft();
             auto & params_dft = resolved_dft.params;
 
-            // Preserve the helper's one-output-per-sequence cap for an MTP
-            // sidecar. Other external drafters may emit whole blocks of logits.
-            if (!params_base.speculative.has_external_mtp_sidecar()) {
+            const bool external_mtp_sidecar = params_base.speculative.has_external_mtp_sidecar();
+            if (!external_mtp_sidecar) {
                 params_dft.n_outputs_max = params_base.n_outputs_max;
             }
 
             params_dft.n_parallel   = 1;
             params_dft.n_ctx        = params_spec.n_ctx == 0 ? llama_n_ctx_seq(ctx_tgt) : params_spec.n_ctx;
-            params_dft.n_batch      = params_dft.n_ctx;
+            // MTP catch-up consumes target batches; its logical KV capacity
+            // can be much larger than any batch it will receive.
+            params_dft.n_batch      = external_mtp_sidecar ? llama_n_batch(ctx_tgt) : params_dft.n_ctx;
+            if (external_mtp_sidecar) {
+                params_dft.n_ubatch = std::min(params_dft.n_ubatch, llama_n_ubatch(ctx_tgt));
+            }
 
             // SPLIT_MODE_TENSOR is target-only: drafter archs have no meta split rules, and the
             // hidden-state feed runs through host buffers anyway — run the drafter as a normal
