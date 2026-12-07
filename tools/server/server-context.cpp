@@ -11976,7 +11976,7 @@ private:
             // can be much larger than any batch it will receive.
             params_dft.n_batch      = external_mtp_sidecar ? llama_n_batch(ctx_tgt) : params_dft.n_ctx;
             if (external_mtp_sidecar) {
-                params_dft.n_ubatch = std::min(params_dft.n_ubatch, llama_n_ubatch(ctx_tgt));
+                params_dft.n_ubatch = std::min<int32_t>(params_dft.n_ubatch, llama_n_ubatch(ctx_tgt));
             }
 
             // SPLIT_MODE_TENSOR is target-only: drafter archs have no meta split rules, and the
