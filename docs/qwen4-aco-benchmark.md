@@ -102,6 +102,11 @@ regression also passed with host raw-key placement enabled. The draft model
 and its KV use CUDA. On the recorded build, its hidden-state handoff during
 long prefill fell back to a host copy.
 
+On Linux, `LLAMA_QWEN4_QSA_LAZY_HOST=1` also lets the host archive and any
+host raw-key pages acquire physical memory on first use. Full occupancy still
+needs memory for all active rows. CUDA cold-row parity and host checkpoint
+roundtrips passed with this option enabled.
+
 ## Prompt and empty-slot gate
 
 Generate a reproducible synthetic smoke or 1M gate prompt through the loaded

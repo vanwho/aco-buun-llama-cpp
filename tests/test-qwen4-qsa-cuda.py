@@ -109,6 +109,11 @@ def run_pair(server, model, directory, top_k):
         qsa_log = logs[1][1].read_text(encoding="utf-8", errors="replace")
         if not re.search(r"QSA target logical rows=512 hot rows=256\b", qsa_log):
             raise AssertionError("QSA did not report the expected 512 logical / 256 hot rows")
+        if sys.platform.startswith("linux") and os.environ.get("LLAMA_QWEN4_QSA_LAZY_HOST") == "1":
+            expected_arenas = 2 if os.environ.get("LLAMA_QWEN4_QSA_HOST_RAW") == "1" else 1
+            arenas = qsa_log.count("(demand-zero anonymous pages)")
+            if arenas != expected_arenas:
+                raise AssertionError(f"expected {expected_arenas} demand-zero QSA arenas, got {arenas}")
         selected = [int(n) for n in re.findall(r"QSA host gather: cold_selected_rows=(\d+)", qsa_log)]
         if not selected or max(selected) == 0:
             raise AssertionError(f"top_k={top_k}: no selected cold rows were observed")
