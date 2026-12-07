@@ -20,7 +20,8 @@ void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
 // Pack encoded rows without dequantizing. Inputs are CUDA-accessible (including
 // an explicitly mapped pinned-host device alias), and the caller owns their
 // lifetime until the stream completes. A dead, negative or out-of-range ID
-// produces an all-zero row. The live mask is strictly positive for live rows.
+// produces an all-zero row. The live mask is strictly positive for live rows;
+// attention must still mask dead slots, since a zero row can receive weight.
 // Output is [query][selection][row_bytes], with caller-provided byte strides.
 // Source and output must not overlap. No storage, host synchronization or
 // implicit transfer is performed here.
