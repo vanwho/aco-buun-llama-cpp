@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "ggml-cpu.h"
+#include "test-encoded-attention-common.h"
 
 #include <cassert>
 #include <cstdint>
@@ -45,4 +46,8 @@ int main() {
         }
     }
     ggml_free(ctx);
+    ggml_backend_t backend = ggml_backend_cpu_init();
+    assert(backend);
+    test_encoded_attention(backend);
+    ggml_backend_free(backend);
 }

@@ -5,6 +5,7 @@
 #include "ggml-turbo-wht.h"
 
 #include "ggml-cuda.h"
+#include "test-encoded-attention-common.h"
 
 #include <algorithm>
 #include <array>
@@ -2213,6 +2214,7 @@ int main(int argc, char ** argv) {
     assert(backend != nullptr);
     test_encoded_sparse_gather(static_cast<ggml_backend_cuda_context *>(backend->context)->stream());
     test_encoded_sparse_gather_graph(backend);
+    test_encoded_attention(backend);
     if (run_encoded_only) {
         ggml_backend_free(backend);
         return 0;
