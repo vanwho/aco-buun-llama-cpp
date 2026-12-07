@@ -41,6 +41,7 @@ python3 scripts/qwen4_aco.py launch --profile native-64k-mtp --model-dir /models
 python3 scripts/qwen4_aco.py launch --profile resident-1m --model-dir /models/qwen4
 python3 scripts/qwen4_aco.py launch --profile resident-1m-mtp --model-dir /models/qwen4
 python3 scripts/qwen4_aco.py launch --profile aco-smoke --model-dir /models/qwen4
+python3 scripts/qwen4_aco.py launch --profile aco-smoke-mtp --model-dir /models/qwen4
 python3 scripts/qwen4_aco.py launch --profile aco-1m-no-mtp --model-dir /models/qwen4
 python3 scripts/qwen4_aco.py launch --profile aco-1m --model-dir /models/qwen4
 ```

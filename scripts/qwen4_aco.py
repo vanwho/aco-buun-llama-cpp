@@ -101,11 +101,11 @@ def launch_args(profile: str, model_dir: Path, binary: str, port: int,
     if profile.startswith("resident-1m"):
         result = common + ["-ctk", "turbo4", "-ctv", "turbo4"]
         return result + (mtp if profile.endswith("-mtp") else [])
-    if profile in ("aco-smoke", "aco-1m", "aco-1m-no-mtp"):
-        smoke = profile == "aco-smoke"
+    if profile in ("aco-smoke", "aco-smoke-mtp", "aco-1m", "aco-1m-no-mtp"):
+        smoke = profile.startswith("aco-smoke")
         if smoke:
             common[common.index("-c") + 1] = "8192"
-        draft = mtp if profile == "aco-1m" else []
+        draft = mtp if profile in ("aco-smoke-mtp", "aco-1m") else []
         return common + ["-ctk", "turbo4", "-ctv", "turbo4", *draft,
                          "--kv-pager", "selective", "--kv-router", "qsa",
                          "--kv-page-size", "256", "--kv-hot-pages", "4" if smoke else "256",
@@ -709,7 +709,7 @@ def parser() -> argparse.ArgumentParser:
     lp = sub.add_parser("launch", help="print a matched launch profile; --execute starts it")
     lp.add_argument("--profile", choices=["native-64k", "native-64k-mtp",
                                             "resident-1m", "resident-1m-mtp", "aco-smoke",
-                                            "aco-1m-no-mtp", "aco-1m"], required=True)
+                                            "aco-smoke-mtp", "aco-1m-no-mtp", "aco-1m"], required=True)
     lp.add_argument("--model-dir", required=True)
     lp.add_argument("--server", default="build-aco/bin/llama-server")
     lp.add_argument("--port", type=int, default=8080)
