@@ -84,7 +84,8 @@ def artifacts(args: argparse.Namespace) -> int:
 
 
 def launch_args(profile: str, model_dir: Path, binary: str, port: int,
-                expert_cache: str = "4096", ubatch: int = 64, n_cpu_moe: int | None = None) -> list[str]:
+                expert_cache: str = "4096", ubatch: int = 64, n_cpu_moe: int | None = None,
+                draft_depth: int = 2) -> list[str]:
     model = str(model_dir / ARTIFACTS[0])
     placement = ["--cpu-moe"] if n_cpu_moe is None else ["--n-cpu-moe", str(n_cpu_moe)]
     common = [binary, "-m", model, "-ngl", "999", *placement, "--moe-cache", expert_cache,
@@ -93,7 +94,7 @@ def launch_args(profile: str, model_dir: Path, binary: str, port: int,
               "-c", str(CONTEXT), "--host", "127.0.0.1",
               "--port", str(port), "--alias", "qwen4-aco", "--metrics"]
     mtp = ["-md", str(model_dir / MTP_FILE), "-ctkd", "turbo4", "-ctvd", "turbo4",
-           "--spec-type", "draft-mtp", "--spec-draft-kv-device", "gpu", "--spec-draft-n-max", "2"]
+           "--spec-type", "draft-mtp", "--spec-draft-kv-device", "gpu", "--spec-draft-n-max", str(draft_depth)]
     if profile.startswith("native-64k"):
         common[common.index("-c") + 1] = "65536"
         return common + ["-ctk", "turbo4", "-ctv", "turbo4", *(mtp if profile.endswith("-mtp") else [])]
@@ -114,7 +115,7 @@ def launch_args(profile: str, model_dir: Path, binary: str, port: int,
 
 def launch(args: argparse.Namespace) -> int:
     argv = launch_args(args.profile, Path(args.model_dir).expanduser().resolve(), args.server, args.port,
-                       args.moe_cache, args.ubatch, args.n_cpu_moe)
+                       args.moe_cache, args.ubatch, args.n_cpu_moe, args.draft_depth)
     env = os.environ.copy()
     if args.verbosity is not None:
         argv.extend(["-lv", str(args.verbosity)])
@@ -717,6 +718,8 @@ def parser() -> argparse.ArgumentParser:
     lp.add_argument("--n-cpu-moe", type=int, choices=range(41), metavar="0..40",
                     help="keep this many early layers' routed experts on CPU and place the remainder on CUDA")
     lp.add_argument("--ubatch", type=int, choices=range(1, 129), default=64, metavar="1..128")
+    lp.add_argument("--draft-depth", type=int, choices=(1, 2), default=2,
+                    help="proposal depth for profiles with the external GPU MTP sidecar")
     lp.add_argument("--execute", action="store_true")
     lp.set_defaults(func=launch)
     bp = sub.add_parser("benchmark", help="run a deterministic empty-slot completion from token IDs")
