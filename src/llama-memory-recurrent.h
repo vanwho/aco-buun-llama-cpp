@@ -50,6 +50,7 @@ public:
     bool seq_rm_attn(llama_seq_id, llama_pos, llama_pos) override { return false; }
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     bool try_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
+    bool can_copy_sequence(llama_seq_id seq_id_src, llama_seq_id seq_id_dst) const;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
@@ -155,6 +156,7 @@ private:
     uint64_t tensor_binding_epoch_ = 0;
 
     void bump_tensor_binding_epoch() noexcept;
+    bool find_copy_cell(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, uint32_t & cell) const;
     //const llama_model & model;
     const llama_hparams & hparams;
 

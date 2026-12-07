@@ -316,6 +316,9 @@ public:
     // llama_memory_hybrid specific API
     //
 
+    bool copy_sequence(llama_seq_id seq_id_src, llama_seq_id seq_id_dst,
+            llama_pos p0, llama_pos p1, bool transient);
+
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
 

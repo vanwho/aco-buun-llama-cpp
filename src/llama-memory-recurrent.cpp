@@ -1043,49 +1043,52 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
     (void) try_seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
-bool llama_memory_recurrent::try_seq_cp(
-        llama_seq_id seq_id_src,
-        llama_seq_id seq_id_dst,
-        llama_pos    p0,
-        llama_pos    p1) {
-    if (seq_id_src == seq_id_dst) {
-        return true;
-    }
-
-    if (p0 < 0) {
-        p0 = 0;
-    }
-
-    if (p1 < 0) {
-        p1 = std::numeric_limits<llama_pos>::max();
-    }
-
+bool llama_memory_recurrent::find_copy_cell(
+        llama_seq_id seq_id_src, llama_seq_id seq_id_dst, uint32_t & cell) const {
+    cell = size;
     if ((uint32_t) seq_id_dst >= size || (uint32_t) seq_id_src >= size) {
         LLAMA_LOG_ERROR("%s: invalid sequence ids for copy: src = %d, dst = %d, size = %u\n",
                 __func__, seq_id_src, seq_id_dst, size);
         return false;
     }
+    if (seq_id_src == seq_id_dst || cells[seq_id_src].tail < 0) {
+        return true;
+    }
+
+    // Recurrent sequences need independent mutable cells. Find a replacement
+    // before removing the destination so exhaustion leaves it intact.
+    for (uint32_t i = head; i < head + size; ++i) {
+        const uint32_t idx = i % size;
+        if (cells[idx].is_empty()) {
+            cell = idx;
+            return true;
+        }
+    }
+
+    LLAMA_LOG_ERROR("%s: failed to find available cell for copy\n", __func__);
+    return false;
+}
+
+bool llama_memory_recurrent::can_copy_sequence(llama_seq_id seq_id_src, llama_seq_id seq_id_dst) const {
+    uint32_t cell;
+    return find_copy_cell(seq_id_src, seq_id_dst, cell);
+}
+
+bool llama_memory_recurrent::try_seq_cp(
+        llama_seq_id seq_id_src,
+        llama_seq_id seq_id_dst,
+        llama_pos /* p0 */,
+        llama_pos /* p1 */) {
+    uint32_t next_empty_cell;
+    if (!find_copy_cell(seq_id_src, seq_id_dst, next_empty_cell)) {
+        return false;
+    }
+    if (seq_id_src == seq_id_dst) {
+        return true;
+    }
 
     auto & tail_src_meta = cells[seq_id_src];
     auto & tail_dst_meta = cells[seq_id_dst];
-
-    uint32_t next_empty_cell = size;
-    if (tail_src_meta.tail >= 0) {
-        // Recurrent states must not share a mutable cell. Reserve the replacement before
-        // clearing the current destination so exhaustion leaves that destination untouched.
-        for (uint32_t i = head; i < head + size; ++i) {
-            const uint32_t idx = i % size;
-            if (cells[idx].is_empty()) {
-                next_empty_cell = idx;
-                break;
-            }
-        }
-
-        if (next_empty_cell == size) {
-            LLAMA_LOG_ERROR("%s: failed to find available cell for copy\n", __func__);
-            return false;
-        }
-    }
 
     if (tail_dst_meta.tail >= 0) {
         // Reservation succeeded (or the source is empty), so replacing the destination is safe.

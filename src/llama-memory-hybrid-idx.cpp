@@ -412,11 +412,6 @@ bool llama_memory_hybrid_idx::try_seq_cp(
     }
     const bool dst_empty = mem_idx && mem_idx->seq_pos_max(seq_id_dst) < 0;
     if (!llama_memory_hybrid::try_seq_cp(seq_id_src, seq_id_dst, p0, p1)) {
-        // The base has already invalidated attention and recurrent state.
-        const bool removed_idx = !mem_idx || mem_idx->seq_rm(seq_id_dst, -1, -1);
-        GGML_ASSERT(removed_idx);
-        GGML_UNUSED(removed_idx);
-        mem_idx_stale_set(seq_id_dst, 0);
         mutation.finish(false);
         return false;
     }
@@ -452,10 +447,6 @@ bool llama_memory_hybrid_idx::try_seq_cp_transient(
     }
     const bool dst_empty = mem_idx && mem_idx->seq_pos_max(seq_id_dst) < 0;
     if (!llama_memory_hybrid::try_seq_cp_transient(seq_id_src, seq_id_dst, p0, p1)) {
-        const bool removed_idx = !mem_idx || mem_idx->seq_rm_transient(seq_id_dst, -1, -1);
-        GGML_ASSERT(removed_idx);
-        GGML_UNUSED(removed_idx);
-        mem_idx_stale_set(seq_id_dst, 0);
         mutation.finish(false);
         return false;
     }

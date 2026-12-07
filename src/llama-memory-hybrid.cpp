@@ -363,21 +363,7 @@ bool llama_memory_hybrid::try_seq_cp(
         llama_seq_id seq_id_dst,
         llama_pos    p0,
         llama_pos    p1) {
-    mutation_scope mutation(this, vbr_operation_kind::sequence_edit,
-            vbr_operation_class::state_api, seq_id_dst, p0, p1);
-
-    // Recurrent copy is the rejecting preflight. It must run before page publication, so a
-    // capacity or rollback refusal leaves both destinations at their previous generation.
-    if (!mem_recr->try_seq_cp(seq_id_src, seq_id_dst, p0, p1)) {
-        mutation.finish(false);
-        return false;
-    }
-    const bool result = mem_attn->try_seq_cp(seq_id_src, seq_id_dst, p0, p1);
-    if (!result) {
-        (void) mem_recr->seq_rm_transient(seq_id_dst, -1, -1);
-    }
-    mutation.finish(result);
-    return result;
+    return copy_sequence(seq_id_src, seq_id_dst, p0, p1, false);
 }
 
 bool llama_memory_hybrid::try_seq_cp_transient(
@@ -385,18 +371,36 @@ bool llama_memory_hybrid::try_seq_cp_transient(
         llama_seq_id seq_id_dst,
         llama_pos    p0,
         llama_pos    p1) {
+    return copy_sequence(seq_id_src, seq_id_dst, p0, p1, true);
+}
+
+bool llama_memory_hybrid::copy_sequence(
+        llama_seq_id seq_id_src,
+        llama_seq_id seq_id_dst,
+        llama_pos p0,
+        llama_pos p1,
+        bool transient) {
     mutation_scope mutation(this, vbr_operation_kind::sequence_edit,
             vbr_operation_class::state_api, seq_id_dst, p0, p1);
-    if (!mem_recr->try_seq_cp(seq_id_src, seq_id_dst, p0, p1)) {
+
+    // Check recurrent capacity before publishing any attention membership.
+    // The recurrent cache is unchanged while attention attempts its copy.
+    if (!mem_recr->can_copy_sequence(seq_id_src, seq_id_dst)) {
         mutation.finish(false);
         return false;
     }
-    const bool result = mem_attn->try_seq_cp_transient(seq_id_src, seq_id_dst, p0, p1);
-    if (!result) {
-        (void) mem_recr->seq_rm_transient(seq_id_dst, -1, -1);
+    const bool copied = transient
+            ? mem_attn->try_seq_cp_transient(seq_id_src, seq_id_dst, p0, p1)
+            : mem_attn->try_seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    if (!copied) {
+        mutation.finish(false);
+        return false;
     }
-    mutation.finish(result);
-    return result;
+
+    const bool recurrent_copied = mem_recr->try_seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    GGML_ASSERT(recurrent_copied);
+    mutation.finish(true);
+    return true;
 }
 
 void llama_memory_hybrid::seq_keep(llama_seq_id seq_id) {
