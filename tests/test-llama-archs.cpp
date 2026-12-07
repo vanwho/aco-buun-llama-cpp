@@ -1724,27 +1724,51 @@ static void test_qwen4_indexed_cache_admission(const size_t seed) {
             GGML_ASSERT(written == data.size());
             return data;
         };
-        const auto before_partial_copy = snapshot();
+        const auto before_copy = snapshot();
         for (const auto & range : { std::pair<llama_pos, llama_pos>{ 1, -1 }, { 0, 3 } }) {
             GGML_ASSERT(!mutation_memory->try_seq_cp(0, 1, range.first, range.second));
-            GGML_ASSERT(snapshot() == before_partial_copy);
+            GGML_ASSERT(snapshot() == before_copy);
             GGML_ASSERT(!mutation_memory->try_seq_cp_transient(0, 1, range.first, range.second));
-            GGML_ASSERT(snapshot() == before_partial_copy);
+            GGML_ASSERT(snapshot() == before_copy);
             assert_mirrored(0);
             assert_mirrored(1);
         }
 
         GGML_ASSERT(!mutation_memory->try_seq_cp(0, 1, 0, -1));
+        GGML_ASSERT(snapshot() == before_copy);
         assert_mirrored(1);
         GGML_ASSERT(mutation_attn->seq_pos_max(1) == 3);
         GGML_ASSERT(mutation_idx ->seq_pos_max(1) == 3);
         GGML_ASSERT(mutation_recr->seq_pos_max(1) == 3);
 
         GGML_ASSERT(!mutation_memory->try_seq_cp_transient(0, 1, 0, -1));
+        GGML_ASSERT(snapshot() == before_copy);
         assert_mirrored(1);
         GGML_ASSERT(mutation_attn->seq_pos_max(1) == 3);
         GGML_ASSERT(mutation_idx ->seq_pos_max(1) == 3);
         GGML_ASSERT(mutation_recr->seq_pos_max(1) == 3);
+
+        // Compare the destination's next token with a context restored from
+        // the pre-copy state, then continue the mutation tests at that state.
+        llama_context_ptr mutation_control(llama_init_from_model(model_and_ctx.first.get(), mutation_params));
+        GGML_ASSERT(mutation_control != nullptr);
+        GGML_ASSERT(llama_state_set_data(mutation_control.get(), before_copy.data(), before_copy.size()) == before_copy.size());
+        const auto decode_next = [](llama_context * ctx) {
+            llama_batch batch = llama_batch_init(1, 0, 1);
+            common_batch_add(batch, 3, 4, { 1 }, true);
+            GGML_ASSERT(llama_decode(ctx, batch) == 0);
+            llama_batch_free(batch);
+            llama_synchronize(ctx);
+            return llama_get_logits_ith(ctx, 0);
+        };
+        const float * refused_logits = decode_next(mutation_ctx.get());
+        const float * control_logits = decode_next(mutation_control.get());
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model_and_ctx.first.get()));
+        GGML_ASSERT(refused_logits != nullptr && control_logits != nullptr);
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            GGML_ASSERT(std::abs(refused_logits[i] - control_logits[i]) < 1e-5f);
+        }
+        GGML_ASSERT(llama_state_set_data(mutation_ctx.get(), before_copy.data(), before_copy.size()) == before_copy.size());
 
         // A successful copy requires an available recurrent destination. Remove the old
         // destination explicitly; failed preflight must not create that space implicitly.
