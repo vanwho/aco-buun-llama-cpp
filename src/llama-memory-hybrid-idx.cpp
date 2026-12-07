@@ -127,7 +127,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return new llama_kv_cache(
             model, hparams_idx, GGML_TYPE_F16, GGML_TYPE_F16, v_trans, offload && !qsa_host_raw, unified,
             kv_size, n_seq_max, n_pad, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
+            nullptr, filter_idx, nullptr, nullptr, {}, "idx_", nullptr,
+            qsa_host_raw && llama_qsa_lazy_host_backing());
     }()) {
     if (compact_index) {
         init_compact_index(model, kv_size, filter_idx);

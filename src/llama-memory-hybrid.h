@@ -17,6 +17,9 @@
 // utilizes instances of llama_memory_recurrent and llama_kv_cache to
 //   support models where each layer may be either attention-based or recurrent
 
+// The opt-in applies only to the QSA target's ordinary CPU index and archive buffers.
+bool llama_qsa_lazy_host_backing();
+
 class llama_memory_hybrid : public llama_memory_i {
 public:
     // Owns the single VBR operation for a hybrid mutation.  The recurrent child is fixed GPU

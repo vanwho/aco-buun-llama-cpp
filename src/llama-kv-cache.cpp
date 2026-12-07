@@ -1038,7 +1038,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_share_cb & share,
     const llama_memory_vbr_params & vbr,
              const char *   name_tag,
-    const struct llama_kv_pager_snapshot * pager_plan) :
+    const struct llama_kv_pager_snapshot * pager_plan,
+                         bool   lazy_cpu_backing) :
     model(model), hparams(hparams), vbr_params_(vbr), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
     other(static_cast<llama_kv_cache *>(mem_other)),
@@ -1703,6 +1704,11 @@ llama_kv_cache::llama_kv_cache(
             // buffers — the flag must come from the allocation path, not a pool.buf match
             is_vmm_buf = buf != nullptr;
         }
+        bool lazy_cpu_allocated = false;
+        if (buf == nullptr && !hparams.no_alloc && lazy_cpu_backing && buft == ggml_backend_cpu_buffer_type()) {
+            buf = ggml_backend_alloc_ctx_tensors_cpu_lazy(ctx.get());
+            lazy_cpu_allocated = buf != nullptr;
+        }
         if (buf == nullptr && !hparams.no_alloc) {
             // co-tenancy hold-aware alloc (a failing ask lands as the claim's one allowed
             // est_partial upward revision)
@@ -1713,7 +1719,8 @@ llama_kv_cache::llama_kv_cache(
         }
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB%s\n", __func__, ggml_backend_buffer_name(buf),
-                ggml_backend_buffer_get_size(buf)/1024.0/1024.0, is_vmm_buf ? " (VA; physical maps on demand)" : "");
+                ggml_backend_buffer_get_size(buf)/1024.0/1024.0, is_vmm_buf ? " (VA; physical maps on demand)" :
+                lazy_cpu_allocated ? " (demand-zero anonymous pages)" : "");
 
         if (!is_vmm_buf) {
             ggml_backend_buffer_clear(buf, 0); // VMM pages are zeroed at map time instead
