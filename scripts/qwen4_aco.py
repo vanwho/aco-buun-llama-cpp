@@ -84,9 +84,10 @@ def artifacts(args: argparse.Namespace) -> int:
 
 
 def launch_args(profile: str, model_dir: Path, binary: str, port: int,
-                expert_cache: str = "4096", ubatch: int = 64) -> list[str]:
+                expert_cache: str = "4096", ubatch: int = 64, n_cpu_moe: int | None = None) -> list[str]:
     model = str(model_dir / ARTIFACTS[0])
-    common = [binary, "-m", model, "-ngl", "999", "--cpu-moe", "--moe-cache", expert_cache,
+    placement = ["--cpu-moe"] if n_cpu_moe is None else ["--n-cpu-moe", str(n_cpu_moe)]
+    common = [binary, "-m", model, "-ngl", "999", *placement, "--moe-cache", expert_cache,
               "--no-repack", "--fit", "off", "-fa", "on", "-np", "1", "-b", "1024", "-ub", str(ubatch),
               "--no-context-shift", "--ctx-checkpoints", "0", "--cache-ram", "0", "--no-warmup",
               "-c", str(CONTEXT), "--host", "127.0.0.1",
@@ -113,7 +114,7 @@ def launch_args(profile: str, model_dir: Path, binary: str, port: int,
 
 def launch(args: argparse.Namespace) -> int:
     argv = launch_args(args.profile, Path(args.model_dir).expanduser().resolve(), args.server, args.port,
-                       args.moe_cache, args.ubatch)
+                       args.moe_cache, args.ubatch, args.n_cpu_moe)
     env = os.environ.copy()
     if args.verbosity is not None:
         argv.extend(["-lv", str(args.verbosity)])
@@ -713,6 +714,8 @@ def parser() -> argparse.ArgumentParser:
     lp.add_argument("--port", type=int, default=8080)
     lp.add_argument("--verbosity", type=int, help="server log level; the cold trace defaults to 4")
     lp.add_argument("--moe-cache", default="4096", help="expert cache in MiB, auto, or off")
+    lp.add_argument("--n-cpu-moe", type=int, choices=range(41), metavar="0..40",
+                    help="keep this many early layers' routed experts on CPU and place the remainder on CUDA")
     lp.add_argument("--ubatch", type=int, choices=range(1, 129), default=64, metavar="1..128")
     lp.add_argument("--execute", action="store_true")
     lp.set_defaults(func=launch)

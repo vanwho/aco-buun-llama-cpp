@@ -51,7 +51,10 @@ profile at a time on the shared 4080. `native-64k` is the 64K native baseline;
 match draft settings. The launcher defaults `LLAMA_QWEN4_COMPACT_INDEX=1`
 for the resident controls and sidecar, and honors an explicit environment value. `aco-smoke` uses 1,024 hot rows and 8,192
 logical positions. `aco-1m` and `aco-1m-no-mtp` use 65,536 hot rows and
-1,048,576 logical positions. Sweep `--moe-cache` and `--ubatch` after the smoke. Record actual CLI, build revision,
+1,048,576 logical positions. Sweep `--moe-cache` and `--ubatch` after the smoke.
+The dynamic expert cache targets small batches. For a prefill control at roughly
+the same expert budget as `--moe-cache 6144`, try `--n-cpu-moe 31 --moe-cache 2048`
+and record the realized placement and minimum free VRAM. Record actual CLI, build revision,
 loaded CUDA library versions, startup log and machine inventory beside each
 run. Compare matched weights first, then compare the profiles with and without
 MTP to report its separate latency and memory cost.
