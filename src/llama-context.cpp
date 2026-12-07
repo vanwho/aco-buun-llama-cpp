@@ -2570,10 +2570,19 @@ void llama_context::sched_reserve() {
         }
 
         if (!have_cuda_gpu) {
-            cparams.fused_gdn_ar = false;
-            cparams.fused_gdn_ch = false;
+            // Qwen4's CPU rollback graph already uses the serial GDN op to
+            // capture snapshots. Use the same arithmetic for ordinary decode
+            // so turning on MTP does not change the recurrent update formula.
+            const bool qwen4_cpu_gdn = model.arch == LLM_ARCH_QWEN4EXP &&
+                std::all_of(backends.begin(), backends.end(), [](const ggml_backend_ptr & backend) {
+                    return ggml_backend_dev_type(ggml_backend_get_device(backend.get())) == GGML_BACKEND_DEVICE_TYPE_CPU;
+                });
+            cparams.fused_gdn_ar = qwen4_cpu_gdn;
+            cparams.fused_gdn_ch = qwen4_cpu_gdn;
             cparams.auto_fgdn    = false;
-            LLAMA_LOG_INFO("%s: fused Gated Delta Net disabled (non-CUDA backend)\n", __func__);
+            LLAMA_LOG_INFO("%s: %s\n", __func__, qwen4_cpu_gdn
+                    ? "using serial Gated Delta Net for Qwen4 CPU decode and rollback"
+                    : "fused Gated Delta Net disabled (non-CUDA backend)");
         }
     }
 

@@ -1089,6 +1089,23 @@ static void test_qwen4_ple_recurrent_resize(const size_t seed) {
         GGML_ASSERT(fabsf(reference_logits[i] - rollback_logits[i]) <= 1e-6f);
     }
 
+    bool no_accelerator = true;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        no_accelerator &= ggml_backend_dev_type(ggml_backend_dev_get(i)) != GGML_BACKEND_DEVICE_TYPE_ACCEL;
+    }
+    if (no_accelerator) {
+        auto ordinary_params = rollback_params;
+        ordinary_params.n_rs_seq = 0;
+        llama_context_ptr ordinary(llama_init_from_model(model.get(), ordinary_params));
+        GGML_ASSERT(ordinary != nullptr);
+        GGML_ASSERT(decode_range(ordinary.get(), 0, 4, false));
+        GGML_ASSERT(decode_range(ordinary.get(), 4, 5, true));
+        llama_synchronize(ordinary.get());
+        const float * ordinary_logits = llama_get_logits(ordinary.get());
+        GGML_ASSERT(ordinary_logits != nullptr);
+        GGML_ASSERT(std::equal(reference_logits, reference_logits + n_vocab, ordinary_logits));
+    }
+
     printf("Qwen4 PLE recurrent resize/rollback test PASSED\n");
 }
 
