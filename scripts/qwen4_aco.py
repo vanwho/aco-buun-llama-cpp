@@ -64,14 +64,14 @@ def artifacts(args: argparse.Namespace) -> int:
     directory = Path(args.model_dir).expanduser().resolve()
     if args.download:
         # HF CLI downloads are explicit, pinned for the target, and constrained
-        # to the four required payloads. MTP revision is emitted for review.
+        # to the four required payloads.
         directory.mkdir(parents=True, exist_ok=True)
         command = ["hf", "download", REPO, *ARTIFACTS, "--revision", REVISION,
-                   "--local-dir", str(directory)]
+                   "--local-dir", str(directory), "--max-workers", "1"]
         print("Running:", shlex.join(command), file=sys.stderr)
         subprocess.run(command, check=True)
         mtp_command = ["hf", "download", MTP_REPO, MTP_FILE, "--revision", MTP_REVISION,
-                       "--local-dir", str(directory)]
+                       "--local-dir", str(directory), "--max-workers", "1"]
         print("Running:", shlex.join(mtp_command), file=sys.stderr)
         subprocess.run(mtp_command, check=True)
     report = inventory(directory)
@@ -161,6 +161,134 @@ def process_snapshot(pid: int | None):
     return {"pid": pid, "available": True, **values}
 
 
+def tokenize_text(base: str, content: str, api_key: str | None, add_special: bool = False) -> list[int]:
+    result = http_json(base.rstrip("/") + "/tokenize", {
+        "content": content, "add_special": add_special, "parse_special": True,
+    }, api_key=api_key)
+    return [int(token) for token in result["tokens"]]
+
+
+def recursive_values(value, wanted: set[str]):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key in wanted:
+                yield key, child
+            yield from recursive_values(child, wanted)
+    elif isinstance(value, list):
+        for child in value:
+            yield from recursive_values(child, wanted)
+
+
+def extract_offload_evidence(slots: list) -> dict:
+    keys = {"mode", "route", "cold_bundle_count", "exact_cold_pages",
+            "h2d_useful_bytes", "exact_h2d_useful_bytes", "exact_h2d_aligned_bytes",
+            "cold_read_bytes", "promotion_pages"}
+    observed = {}
+    for key, value in recursive_values(slots, keys):
+        observed[key] = value
+    def positive(*names):
+        for name in names:
+            try:
+                if float(observed.get(name, 0) or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return False
+    cold = positive("cold_bundle_count", "exact_cold_pages")
+    moved = positive("h2d_useful_bytes", "exact_h2d_useful_bytes", "exact_h2d_aligned_bytes", "cold_read_bytes", "promotion_pages")
+    return {"markers": observed, "cold_work_observed": cold,
+            "host_to_device_or_promotion_observed": moved,
+            "cold_offload_proven": cold and moved}
+
+
+def build_prompt(tokenize, expected: int, seed: int) -> tuple[list[int], dict]:
+    """Compose exact token IDs from native-tokenized sections and filler blocks."""
+    preamble = tokenize("Long-term archive for the Meridian field study. Preserve exact identifiers.\n", True)
+    filler = tokenize(
+        " Routine log entry: measurements were checked, the instrument was reset, "
+        "and the next observation was filed with its date and location.\n"
+    )
+    if not filler:
+        raise ValueError("native tokenizer returned no filler IDs")
+    fact_id = "CASE-7F3"
+    fact_value = "ORCHID-47"
+    distractors = ["ORCHID-74", "ORCHID-91", "ORCHID-14", "ORCHID-63"]
+    anchors = []
+    for i, value in enumerate(distractors):
+        anchors.append({"kind": "distractor", "text":
+            f"Unrelated decoy record {i + 1}: case CASE-{i + 1:02d} listed code {value}.\n"})
+    anchors.append({"kind": "fact", "text":
+        f"Verified archive entry: {fact_id} has recovery code {fact_value}. This verified entry overrides decoys.\n"})
+    query = tokenize(f"Question: what recovery code belongs to {fact_id}? Reply with the code only.\n")
+    anchor_tokens = [tokenize(item["text"]) for item in anchors]
+    content_budget = expected - len(preamble) - len(query) - sum(map(len, anchor_tokens))
+    if content_budget < 0:
+        raise ValueError(f"expected count {expected} is too small for facts and query")
+    # Place the fact near the end, while decoys are spread throughout the prefix.
+    fractions = [0.08, 0.24, 0.43, 0.66, 0.86]
+    desired = [int(content_budget * x) for x in fractions]
+    pieces: list[int] = list(preamble)
+    cursor = 0
+    positions = []
+    # Deterministic offset jitter prevents anchor placement from always aligning
+    # to the same repeated filler block. It does not alter prompt token count.
+    jitter = seed % max(1, len(filler))
+    for i, token_ids in enumerate(anchor_tokens):
+        target = max(cursor, desired[i] + jitter)
+        target = min(content_budget, target)
+        gap = target - cursor
+        pieces.extend(filler * (gap // len(filler)))
+        pieces.extend(filler[:gap % len(filler)])
+        cursor = target
+        start = len(pieces)
+        pieces.extend(token_ids)
+        positions.append({"kind": anchors[i]["kind"], "token_start": start,
+                          "token_end": start + len(token_ids)})
+    trailing = content_budget - cursor
+    if trailing < 0:
+        raise ValueError("anchor placement exceeded filler budget")
+    pieces.extend(filler * (trailing // len(filler)))
+    pieces.extend(filler[:trailing % len(filler)])
+    query_start = len(pieces)
+    pieces.extend(query)
+    if len(pieces) != expected:
+        raise AssertionError(f"internal exact-count error: {len(pieces)} != {expected}")
+    fact_index = next(i for i, item in enumerate(anchors) if item["kind"] == "fact")
+    positions[fact_index]["expected_value"] = fact_value
+    positions[fact_index]["record_id"] = fact_id
+    return pieces, {
+        "fact_id": fact_id, "expected_answer": fact_value,
+        "distractor_values": distractors, "anchor_positions": positions,
+        "query_token_start": query_start, "filler_token_ids": len(filler),
+        "preamble_token_ids": len(preamble), "query_token_ids": len(query),
+    }
+
+
+def generate_prompt(args: argparse.Namespace) -> int:
+    expected = args.expected_tokens
+    if expected is None:
+        expected = 4096 if args.stage == "smoke" else PROMPT_TOKENS
+    if args.stage == "synthetic" and args.expected_tokens is None:
+        raise SystemExit("--stage synthetic requires --expected-tokens")
+    base = args.url.rstrip("/")
+    api_key = args.api_key or os.environ.get("LLAMA_API_KEY")
+    ids, facts = build_prompt(lambda content, add=False: tokenize_text(base, content, api_key, add), expected, args.seed)
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"tokens": ids}, separators=(",", ":")) + "\n")
+    meta = {
+        "stage": args.stage, "prompt_tokens": len(ids), "expected_tokens": expected,
+        "tokenizer_url": base, "seed": args.seed, "synthetic_filler": True,
+        "known_facts": facts, "token_ids_path": str(out.resolve()),
+        "token_ids_sha256": sha256(out),
+    }
+    meta_path = Path(args.metadata or (str(out) + ".meta.json"))
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+    print(json.dumps({"token_ids": str(out), "metadata": str(meta_path),
+                      "prompt_tokens": len(ids), "sha256": meta["token_ids_sha256"]}, indent=2))
+    return 0
+
+
 def benchmark(args: argparse.Namespace) -> int:
     ids = read_token_ids(Path(args.tokens))
     expected = args.expected_tokens
@@ -170,6 +298,16 @@ def benchmark(args: argparse.Namespace) -> int:
         raise SystemExit("prompt plus reserved output/lookahead exceeds configured context")
     if args.max_tokens > args.output_reserve:
         raise SystemExit("max-tokens exceeds the declared output reserve")
+    if args.append_boundary and args.max_tokens != 0:
+        raise SystemExit("--append-boundary requires --max-tokens 0 so append starts from a clean prompt frontier")
+    prompt_meta = json.loads(Path(args.prompt_metadata).read_text()) if args.prompt_metadata else None
+    if prompt_meta and prompt_meta.get("token_ids_sha256") != sha256(Path(args.tokens)):
+        raise SystemExit("prompt metadata token hash does not match --tokens file")
+    expected_answer = prompt_meta.get("known_facts", {}).get("expected_answer") if prompt_meta else None
+    if args.require_answer and not expected_answer:
+        raise SystemExit("--require-answer requires prompt metadata with known_facts.expected_answer")
+    if args.require_answer and args.max_tokens == 0:
+        raise SystemExit("--require-answer needs a positive --max-tokens value")
     base = args.url.rstrip("/")
     key = args.api_key or os.environ.get("LLAMA_API_KEY")
     slots = http_json(base + "/slots", api_key=key)
@@ -190,6 +328,8 @@ def benchmark(args: argparse.Namespace) -> int:
     }, api_key=key)
     elapsed = time.monotonic() - started
     after_slots = http_json(base + "/slots", api_key=key)
+    response_text = response.get("content") or ""
+    answer_matches = (expected_answer.lower() in response_text.lower()) if expected_answer else None
     metrics = None
     try:
         req = Request(base + "/metrics", headers={"Authorization": f"Bearer {key}"} if key else {})
@@ -213,18 +353,100 @@ def benchmark(args: argparse.Namespace) -> int:
         "empty_slot_before_request": True, "context_tokens": args.context,
         "output_reserve_tokens": args.output_reserve,
         "max_tokens": args.max_tokens, "seed": args.seed,
+        "expected_answer": expected_answer, "answer_matches": answer_matches,
         "wall_seconds": elapsed, "response": response,
         "slots_after": after_slots, "metrics_text": metrics,
+        "offload_evidence": extract_offload_evidence(after_slots),
         "nvidia_smi_before": gpu_before, "nvidia_smi_after": gpu_after,
         "server_process_before": process_before, "server_process_after": process_after,
         "startup_log": startup_log,
     }
+    if args.append_boundary:
+        room = args.context - len(ids)
+        if room != args.output_reserve:
+            raise SystemExit("append boundary requires prompt_tokens + output_reserve == context")
+        token = ids[-1]
+        append_ids = [token] * room
+        append_result = {"append_tokens": room, "target_tokens": len(ids) + room}
+        try:
+            append_result["at_boundary_response"] = http_json(base + "/completion", {
+                "prompt": ids + append_ids, "n_predict": 0, "temperature": 0,
+                "seed": args.seed, "cache_prompt": True,
+            }, api_key=key)
+            append_result["tokens_cached"] = append_result["at_boundary_response"].get("tokens_cached")
+            append_result["tokens_evaluated"] = append_result["at_boundary_response"].get("tokens_evaluated")
+            append_result["boundary_accepted"] = (
+                not bool(append_result["at_boundary_response"].get("truncated"))
+                and append_result["tokens_cached"] == len(ids)
+                and append_result["tokens_evaluated"] == args.context
+            )
+        except HTTPError as exc:
+            append_result["boundary_accepted"] = False
+            append_result["boundary_http_status"] = exc.code
+            append_result["boundary_error"] = exc.read().decode(errors="replace")[:4000]
+        overflow_result = {"overflow_tokens": 1, "target_tokens": len(ids) + room + 1}
+        try:
+            overflow_result["response"] = http_json(base + "/completion", {
+                "prompt": ids + append_ids + [token], "n_predict": 0,
+                "temperature": 0, "seed": args.seed, "cache_prompt": True,
+            }, api_key=key)
+            overflow_result["refused_or_truncated"] = bool(overflow_result["response"].get("truncated"))
+        except HTTPError as exc:
+            overflow_result["refused_or_truncated"] = True
+            overflow_result["http_status"] = exc.code
+            overflow_result["error"] = exc.read().decode(errors="replace")[:4000]
+        append_result["overflow_check"] = overflow_result
+        output["append_boundary"] = append_result
+    if args.require_cold and not output["offload_evidence"]["cold_offload_proven"]:
+        output["cold_offload_requirement_failed"] = True
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(output, indent=2) + "\n")
     print(json.dumps({"output": str(out), "wall_seconds": elapsed,
-                      "usage": response.get("timings", response.get("usage"))}, indent=2))
+                      "usage": response.get("timings", response.get("usage")),
+                      "answer_matches": answer_matches,
+                      "offload_evidence": output["offload_evidence"],
+                      "append_boundary": output.get("append_boundary")}, indent=2))
+    if args.require_cold and not output["offload_evidence"]["cold_offload_proven"]:
+        return 2
+    if args.require_answer and answer_matches is not True:
+        return 4
+    if args.append_boundary and args.require_boundary:
+        append = output.get("append_boundary", {})
+        if not append.get("boundary_accepted") or not append.get("overflow_check", {}).get("refused_or_truncated"):
+            return 3
     return 0
+
+
+def compare_runs(args: argparse.Namespace) -> int:
+    control = json.loads(Path(args.control).read_text())
+    candidate = json.loads(Path(args.candidate).read_text())
+    fields = ["prompt_token_ids_sha256", "prompt_tokens_requested", "context_tokens",
+              "output_reserve_tokens", "max_tokens", "seed"]
+    mismatches = {key: {"control": control.get(key), "candidate": candidate.get(key)}
+                  for key in fields if control.get(key) != candidate.get(key)}
+    c_wall = float(control.get("wall_seconds", 0) or 0)
+    v_wall = float(candidate.get("wall_seconds", 0) or 0)
+    comparison = {
+        "matched": not mismatches, "matched_fields": fields, "mismatches": mismatches,
+        "control_profile": control.get("profile"), "candidate_profile": candidate.get("profile"),
+        "control_wall_seconds": c_wall, "candidate_wall_seconds": v_wall,
+        "wall_delta_seconds": v_wall - c_wall,
+        "candidate_vs_control_percent": ((v_wall / c_wall - 1) * 100) if c_wall else None,
+        "control_cold_offload_proven": control.get("offload_evidence", {}).get("cold_offload_proven", False),
+        "candidate_cold_offload_proven": candidate.get("offload_evidence", {}).get("cold_offload_proven", False),
+        "control_response": control.get("response"), "candidate_response": candidate.get("response"),
+        "output_texts_equal": control.get("response", {}).get("content") == candidate.get("response", {}).get("content"),
+        "control_answer_matches": control.get("answer_matches"),
+        "candidate_answer_matches": candidate.get("answer_matches"),
+    }
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(comparison, indent=2) + "\n")
+    print(json.dumps({"output": str(out), "matched": comparison["matched"],
+                      "wall_delta_seconds": comparison["wall_delta_seconds"],
+                      "candidate_vs_control_percent": comparison["candidate_vs_control_percent"]}, indent=2))
+    return 0 if comparison["matched"] else 2
 
 
 def parser() -> argparse.ArgumentParser:
@@ -254,9 +476,28 @@ def parser() -> argparse.ArgumentParser:
     bp.add_argument("--api-key")
     bp.add_argument("--startup-log", help="server log path; its tail is embedded in the run artifact")
     bp.add_argument("--server-pid", type=int, help="server PID for Linux VmRSS/VmHWM/VmLck/VmSwap snapshots")
+    bp.add_argument("--prompt-metadata", help="metadata JSON emitted by generate-prompt; enables expected-answer recording")
+    bp.add_argument("--require-answer", action="store_true", help="fail unless completion contains metadata's expected answer")
+    bp.add_argument("--require-cold", action="store_true", help="fail unless slot markers prove cold page work and transferred bytes")
+    bp.add_argument("--append-boundary", action="store_true", help="append exactly to context capacity then submit one overflow token")
+    bp.add_argument("--require-boundary", action="store_true", help="fail unless exact boundary is accepted and overflow is refused/truncated")
     bp.add_argument("--log-tail-chars", type=int, default=200_000)
     bp.add_argument("--output", default="artifacts/qwen4-aco-run.json")
     bp.set_defaults(func=benchmark)
+    gp = sub.add_parser("generate-prompt", help="generate exact-count token-ID prompt through native /tokenize")
+    gp.add_argument("--url", default="http://127.0.0.1:8080")
+    gp.add_argument("--stage", choices=["smoke", "gate", "synthetic"], default="smoke")
+    gp.add_argument("--expected-tokens", type=int)
+    gp.add_argument("--seed", type=int, default=42)
+    gp.add_argument("--api-key")
+    gp.add_argument("--output", default="artifacts/qwen4-prompt-token-ids.json")
+    gp.add_argument("--metadata")
+    gp.set_defaults(func=generate_prompt)
+    cp = sub.add_parser("compare", help="compare runs with a matched prompt and report measured difference")
+    cp.add_argument("--control", required=True)
+    cp.add_argument("--candidate", required=True)
+    cp.add_argument("--output", default="artifacts/qwen4-aco-comparison.json")
+    cp.set_defaults(func=compare_runs)
     return p
 
 
