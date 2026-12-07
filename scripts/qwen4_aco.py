@@ -90,7 +90,7 @@ def launch_args(profile: str, model_dir: Path, binary: str, port: int,
               "--no-repack", "--fit", "off", "-fa", "on", "-np", "1", "-b", "1024", "-ub", str(ubatch),
               "--no-context-shift", "--ctx-checkpoints", "0", "--cache-ram", "0", "--no-warmup",
               "-c", str(CONTEXT), "--host", "127.0.0.1",
-              "--port", str(port), "--alias", "qwen4-aco"]
+              "--port", str(port), "--alias", "qwen4-aco", "--metrics"]
     mtp = ["-md", str(model_dir / MTP_FILE), "-ctkd", "turbo4", "-ctvd", "turbo4",
            "--spec-type", "draft-mtp", "--spec-draft-kv-device", "gpu", "--spec-draft-n-max", "2"]
     if profile.startswith("native-64k"):
@@ -114,9 +114,11 @@ def launch_args(profile: str, model_dir: Path, binary: str, port: int,
 def launch(args: argparse.Namespace) -> int:
     argv = launch_args(args.profile, Path(args.model_dir).expanduser().resolve(), args.server, args.port,
                        args.moe_cache, args.ubatch)
-    print(shlex.join(argv), flush=True)
+    env = os.environ.copy()
+    compact = env.setdefault("LLAMA_QWEN4_COMPACT_INDEX", "1")
+    print(f"LLAMA_QWEN4_COMPACT_INDEX={shlex.quote(compact)} {shlex.join(argv)}", flush=True)
     if args.execute:
-        os.execvpe(argv[0], argv, os.environ)
+        os.execvpe(argv[0], argv, env)
     return 0
 
 

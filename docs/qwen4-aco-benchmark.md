@@ -48,8 +48,8 @@ python3 scripts/qwen4_aco.py launch --profile aco-1m --model-dir /models/qwen4
 Commands are printed for review. Add `--execute` to start one. Run only one
 profile at a time on the shared 4080. `native-64k` is the 64K native baseline;
 `resident-1m` is the long-context all-resident control; their `-mtp` variants
-match draft settings. The resident profiles use compact indexing when launched
-with `LLAMA_QWEN4_COMPACT_INDEX=1`. `aco-smoke` uses 1,024 hot rows and 8,192
+match draft settings. The launcher defaults `LLAMA_QWEN4_COMPACT_INDEX=1`
+for the resident controls and sidecar, and honors an explicit environment value. `aco-smoke` uses 1,024 hot rows and 8,192
 logical positions. `aco-1m` and `aco-1m-no-mtp` use 65,536 hot rows and
 1,048,576 logical positions. Sweep `--moe-cache` and `--ubatch` after the smoke. Record actual CLI, build revision,
 loaded CUDA library versions, startup log and machine inventory beside each
