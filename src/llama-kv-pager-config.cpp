@@ -84,6 +84,10 @@ bool llama_kv_router_parse_mode(const std::string & raw, llama_kv_router_mode & 
         out = llama_kv_router_mode::probe_rerank;
         return true;
     }
+    if (raw == "qsa") {
+        out = llama_kv_router_mode::qsa;
+        return true;
+    }
     return false;
 }
 

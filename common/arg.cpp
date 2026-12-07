@@ -584,7 +584,7 @@ static void common_kv_pager_set_mode(common_params & params, const std::string &
 
 static void common_kv_router_set_mode(common_params & params, const std::string & value) {
     if (!llama_kv_router_parse_mode(value, params.kv_pager.router)) {
-        throw std::invalid_argument("invalid --kv-router mode (expected legacy or probe-rerank)");
+        throw std::invalid_argument("invalid --kv-router mode (expected legacy, probe-rerank or qsa)");
     }
 }
 
@@ -2330,7 +2330,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) { common_kv_pager_set_mode(params, value); }
     ).set_env("LLAMA_KV_PAGER"));
     add_opt(common_arg(
-        {"--kv-router"}, "legacy|probe-rerank",
+        {"--kv-router"}, "legacy|probe-rerank|qsa",
         "KV pager ranking mode (default: legacy)",
         [](common_params & params, const std::string & value) { common_kv_router_set_mode(params, value); }
     ).set_env("LLAMA_KV_ROUTER"));

@@ -1011,6 +1011,7 @@ llama_context::llama_context(
                 return nullptr;
             },
             /*.kv_pager_plan =*/ kv_pager_plan_valid_ ? &kv_pager_plan_ : nullptr,
+            /*.qsa_hot_rows  =*/ kv_pager.router == llama_kv_router_mode::qsa ? kv_pager.hot_pages.value * kv_pager.page_size : 0,
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
@@ -1486,6 +1487,29 @@ void llama_context::begin_kv_pager_proof_request() noexcept {
 }
 
 void llama_context::validate_kv_pager_capability(ggml_type type_k, ggml_type type_v) const {
+    if (kv_pager.router == llama_kv_router_mode::qsa) {
+        const uint64_t hot_rows = uint64_t(kv_pager.hot_pages.value) * kv_pager.page_size;
+        const auto * device = model.devices.size() == 1 && !model.devices[0].is_meta ? model.devices[0].dev : nullptr;
+        const bool cuda = device && std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(model.devices[0].dev))) == "CUDA";
+        const bool static_turbo4 = type_k == GGML_TYPE_TURBO4_0 && type_v == GGML_TYPE_TURBO4_0 &&
+            !cparams.vbr_dynamic && cparams.vbr_vram_budget_bytes == 0 && cparams.vbr_min_bits == 0.0;
+        if (kv_pager.mode != llama_kv_pager_mode::selective || model.arch != LLM_ARCH_QWEN4EXP ||
+            cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || model.hparams.indexer_kpool != 4 ||
+            cparams.n_seq_max != 1 || !cparams.causal_attn || !cparams.flash_attn || !cparams.offload_kqv ||
+            !cuda || !static_turbo4 || kv_pager.page_size != 256 || kv_pager.hot_pages.automatic ||
+            hot_rows < cparams.n_ubatch || hot_rows > cparams.n_ctx_seq || cparams.n_ubatch > 128) {
+            throw std::runtime_error("QSA requires selective paging, Qwen4 four-token pools, one CUDA device and causal sequence, "
+                    "static Turbo4 K/V, Flash Attention, 256-token pages, explicit hot pages and ubatch up to 128");
+        }
+        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+            if (!model.hparams.is_recr(il) && (model.dev_layer(il) != device ||
+                model.hparams.n_embd_head_k(il) % 128 != 0 || model.hparams.n_embd_head_v(il) % 128 != 0 ||
+                model.hparams.dsv4_compress_ratios[il] != 4)) {
+                throw std::runtime_error("QSA requires all target attention layers and four-token indexers on CUDA");
+            }
+        }
+        return;
+    }
     if (!kv_pager.enabled()) {
         return;
     }
@@ -1537,7 +1561,7 @@ void llama_context::validate_kv_pager_capability(ggml_type type_k, ggml_type typ
 void llama_context::plan_kv_pager() {
     kv_pager_plan_ = {};
     kv_pager_plan_valid_ = false;
-    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+    if (kv_pager.router == llama_kv_router_mode::qsa || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
         return;
     }
     if (kv_pager.mode != llama_kv_pager_mode::selective &&
@@ -1689,7 +1713,7 @@ void llama_context::init_kv_pager() {
     // the owner here loses the host catalogue, provisional turn and immutable
     // history while memory still contains the old KV rows. Admission/binding
     // is once per context; a different L/H configuration needs a fresh context.
-    if (!kv_pager.enabled() || kv_pager_owner != nullptr) {
+    if (!kv_pager.enabled() || kv_pager_owner != nullptr || kv_pager.router == llama_kv_router_mode::qsa) {
         return;
     }
     ggml_backend_t backend = find_gpu_backend();

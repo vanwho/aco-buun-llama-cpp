@@ -41,7 +41,8 @@ public:
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx,
-    const llama_memory_vbr_params & vbr = {});
+    const llama_memory_vbr_params & vbr = {},
+    uint32_t qsa_hot_rows = 0);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -128,6 +129,17 @@ private:
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
     std::unique_ptr<kpool_layout> kpool_lay;
+
+    struct qsa_hot_cell {
+        llama_pos pos = -1;
+        uint32_t cell = UINT32_MAX;
+    };
+    std::vector<qsa_hot_cell> qsa_hot_slots;
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> qsa_hot_layers;
+    ggml_context_ptr qsa_hot_ctx;
+    ggml_backend_buffer_ptr qsa_hot_buffer;
+    bool qsa_host_backing() const { return !qsa_hot_slots.empty(); }
+    void qsa_invalidate_hot();
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
     void mem_idx_stale_copy(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, bool dst_empty);
@@ -182,6 +194,7 @@ public:
 
     bool next()  override;
     bool apply() override;
+    void finish(bool graph_succeeded) override;
 
     //
     // llama_memory_hybrid_idx_context specific API
@@ -189,6 +202,10 @@ public:
 
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
+
+    uint32_t get_qsa_hot_rows() const;
+    std::pair<ggml_tensor *, ggml_tensor *> get_qsa_hot_layer(int32_t il) const;
+    void set_input_qsa_hot(ggml_tensor * write_idxs, ggml_tensor * hot_map) const;
 
     uint32_t get_n_kpool() const;
     uint32_t get_n_kpool_new() const;
@@ -211,6 +228,8 @@ private:
     // the indexer cells of each ubatch, kept for pools in cache order (qwen4exp): token s*n + i of ubatch u
     // sits in cell idxs[s][i] of stream strm[s] of sinfos_kpool[u], and several cells can share a position
     const slot_info_vec_t sinfos_kpool;
+    const slot_info_vec_t sinfos_qsa_hot;
+    bool qsa_hot_write_pending = false;
 
     // null unless the model has an indexer
     const llama_memory_context_ptr ctx_idx;

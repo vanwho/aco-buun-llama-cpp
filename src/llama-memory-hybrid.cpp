@@ -171,7 +171,8 @@ llama_memory_hybrid::llama_memory_hybrid(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
     const llama_memory_vbr_params & vbr,
-    const struct llama_kv_pager_snapshot * pager_plan) :
+    const struct llama_kv_pager_snapshot * pager_plan,
+    bool host_attention) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -179,7 +180,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         type_k,
         type_v,
         v_trans,
-        offload,
+        offload && !host_attention,
         unified,
         kv_size,
         n_seq_max,

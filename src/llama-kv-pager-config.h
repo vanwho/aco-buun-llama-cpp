@@ -19,6 +19,7 @@ enum class llama_kv_retrieval_policy : uint8_t {
 enum class llama_kv_router_mode : uint8_t {
     legacy = 0,
     probe_rerank,
+    qsa,
 };
 
 struct llama_kv_pager_auto_size {

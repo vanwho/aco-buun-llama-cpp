@@ -117,6 +117,7 @@ struct llama_memory_params {
 
     // Borrowed for create_memory(); the owning context retains the plan.
     const struct llama_kv_pager_snapshot * kv_pager_plan = nullptr;
+    uint32_t qsa_hot_rows = 0;
 };
 
 // TurboQuant dynamic-VBR runtime parameters, threaded from llama_context_params through

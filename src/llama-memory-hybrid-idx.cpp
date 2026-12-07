@@ -77,13 +77,14 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
     const layer_filter_cb & filter_idx,
-    const llama_memory_vbr_params & vbr) :
+    const llama_memory_vbr_params & vbr,
+    uint32_t qsa_hot_rows) :
     llama_memory_hybrid(
         model,
         type_k, type_v, v_trans, kv_size, n_pad, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, offload, unified,
-        filter_attn, filter_recr, vbr),
+        filter_attn, filter_recr, vbr, nullptr, qsa_hot_rows != 0),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -109,9 +110,58 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             kv_size, n_seq_max, n_pad, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {
+    if (qsa_hot_rows == 0) {
+        return;
+    }
+
+    GGML_ASSERT(n_seq_max == 1 && offload && !v_trans && type_k == GGML_TYPE_TURBO4_0 && type_v == GGML_TYPE_TURBO4_0);
+    qsa_hot_slots.resize(qsa_hot_rows);
+    qsa_hot_layers.resize(model.hparams.n_layer_all);
+    qsa_hot_ctx.reset(ggml_init({2 * qsa_hot_layers.size() * ggml_tensor_overhead(), nullptr, true}));
+    if (!qsa_hot_ctx) {
+        throw std::runtime_error("QSA: failed to allocate hot cache metadata");
+    }
+    ggml_backend_buffer_type_t buft = nullptr;
+    size_t hot_bytes = 0;
+    for (uint32_t il = 0; il < qsa_hot_layers.size(); ++il) {
+        if (!filter_attn(il)) {
+            continue;
+        }
+        auto * layer_buft = ggml_backend_dev_buffer_type(model.dev_layer(il));
+        if (buft != nullptr && buft != layer_buft) {
+            throw std::runtime_error("QSA: hot KV must use one device buffer type");
+        }
+        buft = layer_buft;
+        const auto n_embd_k = model.hparams.n_embd_k_gqa(il);
+        const auto n_embd_v = model.hparams.n_embd_v_gqa(il);
+        auto * k = ggml_new_tensor_2d(qsa_hot_ctx.get(), type_k, n_embd_k, qsa_hot_rows);
+        auto * v = ggml_new_tensor_2d(qsa_hot_ctx.get(), type_v, n_embd_v, qsa_hot_rows);
+        ggml_format_name(k, "qsa_hot_k_%u", il);
+        ggml_format_name(v, "qsa_hot_v_%u", il);
+        qsa_hot_layers[il] = {k, v};
+        hot_bytes += ggml_nbytes(k) + ggml_nbytes(v);
+    }
+    if (buft == nullptr) {
+        throw std::runtime_error("QSA: no eligible attention layers");
+    }
+    qsa_hot_buffer.reset(model.hparams.no_alloc ? ggml_backend_buft_alloc_buffer(buft, 0) :
+            ggml_backend_alloc_ctx_tensors_from_buft(qsa_hot_ctx.get(), buft));
+    if (!qsa_hot_buffer) {
+        throw std::runtime_error("QSA: failed to allocate target hot KV buffer");
+    }
+    if (!model.hparams.no_alloc) {
+        ggml_backend_buffer_clear(qsa_hot_buffer.get(), 0);
+    }
+    LLAMA_LOG_INFO("%s: QSA target logical rows=%u hot rows=%u hot payload=%zu bytes (host Turbo4 backing)\n",
+            __func__, kv_size, qsa_hot_rows, hot_bytes);
+}
+
+void llama_memory_hybrid_idx::qsa_invalidate_hot() {
+    std::fill(qsa_hot_slots.begin(), qsa_hot_slots.end(), qsa_hot_cell{});
 }
 
 void llama_memory_hybrid_idx::index_state_restored() {
+    qsa_invalidate_hot();
     // the restore rewrote the cells behind the pool layout's back
     mem_idx_stale_set(-1, 0);
 }
@@ -223,6 +273,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lc
 void llama_memory_hybrid_idx::clear(bool data) {
     mutation_scope mutation(this, vbr_operation_kind::sequence_edit,
             vbr_operation_class::state_api, -1, 0, std::numeric_limits<llama_pos>::max(), mem_idx.get());
+    qsa_invalidate_hot();
     get_mem_attn()->clear(data);
     get_mem_recr()->clear(data);
     if (mem_idx) {
@@ -541,6 +592,9 @@ void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = llama_memory_hybrid::memory_breakdown();
+    if (qsa_hot_buffer) {
+        mb[ggml_backend_buffer_get_type(qsa_hot_buffer.get())] += ggml_backend_buffer_get_size(qsa_hot_buffer.get());
+    }
 
     if (mem_idx) {
         for (const auto & buft_size : mem_idx->memory_breakdown()) {
@@ -566,6 +620,7 @@ void llama_memory_hybrid_idx::state_append_range(llama_io_read_i & io, llama_seq
     if (mem_idx) {
         throw std::runtime_error("indexed memory does not support position-range state");
     }
+    qsa_invalidate_hot();
     llama_memory_hybrid::state_append_range(io, seq_id, p0, p1, p_limit);
 }
 
@@ -594,6 +649,7 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
             vbr_operation_class::state_api, seq_id, 0, std::numeric_limits<llama_pos>::max(), mem_idx.get());
 
     // restored keys bypass the ubatch path that tracks the pool layout
+    qsa_invalidate_hot();
     mem_idx_stale_set(-1, 0);
 
     try {
@@ -856,6 +912,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
     mem(mem),
     ns_ubatch(llama_memory_hybrid_idx_ns(sinfos_idx)),
     sinfos_kpool(mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && mem->get_kpool_by_order() ? sinfos_idx : slot_info_vec_t()),
+    sinfos_qsa_hot(mem->qsa_host_backing() ? sinfos_idx : slot_info_vec_t()),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
         // the indexer shares the attention KQ mask, so its n_kv follows the attention cache's
         new llama_kv_cache_context(mem->get_mem_idx(), std::move(sinfos_idx), ubatches, get_attn()->batch_stable())) {
@@ -885,6 +942,7 @@ bool llama_memory_hybrid_idx_context::next() {
 
 bool llama_memory_hybrid_idx_context::apply() {
     bool res = apply_atomic(ctx_idx.get(), mem != nullptr ? mem->get_mem_idx() : nullptr);
+    qsa_hot_write_pending = res && !sinfos_qsa_hot.empty();
 
     if (is_update) {
         // a K-shift, defrag or stream copy moves indexer keys between cells
@@ -901,6 +959,58 @@ bool llama_memory_hybrid_idx_context::apply() {
     }
 
     return res;
+}
+
+void llama_memory_hybrid_idx_context::finish(bool graph_succeeded) {
+    llama_memory_hybrid_context::finish(graph_succeeded);
+    if (!qsa_hot_write_pending) {
+        return;
+    }
+    qsa_hot_write_pending = false;
+    const auto & batch = get_ubatch();
+    const auto & cells = sinfos_qsa_hot.at(i_cur).idxs.at(0);
+    for (uint32_t i = 0; i < batch.n_tokens; ++i) {
+        auto & slot = mem->qsa_hot_slots[uint32_t(batch.pos[i]) % get_qsa_hot_rows()];
+        slot = graph_succeeded ? llama_memory_hybrid_idx::qsa_hot_cell{batch.pos[i], cells[i]} :
+                llama_memory_hybrid_idx::qsa_hot_cell{};
+    }
+}
+
+uint32_t llama_memory_hybrid_idx_context::get_qsa_hot_rows() const {
+    return mem == nullptr ? 0 : uint32_t(mem->qsa_hot_slots.size());
+}
+
+std::pair<ggml_tensor *, ggml_tensor *> llama_memory_hybrid_idx_context::get_qsa_hot_layer(int32_t il) const {
+    return mem->qsa_hot_layers.at(il);
+}
+
+void llama_memory_hybrid_idx_context::set_input_qsa_hot(ggml_tensor * write_idxs, ggml_tensor * hot_map) const {
+    const auto & batch = get_ubatch();
+    const auto & current = sinfos_qsa_hot.at(i_cur).idxs.at(0);
+    const auto & occupied = mem->get_mem_attn()->get_cells(0);
+    const uint32_t rows = get_qsa_hot_rows();
+    auto * writes = static_cast<int64_t *>(write_idxs->data);
+    auto * map = static_cast<float *>(hot_map->data);
+    std::fill_n(map, hot_map->ne[1], 0.0f);
+    for (uint32_t slot = 0; slot < rows; ++slot) {
+        const auto & cached = mem->qsa_hot_slots[slot];
+        if (cached.cell < hot_map->ne[1] && !occupied.is_empty(cached.cell) && occupied.pos_get(cached.cell) == cached.pos) {
+            map[cached.cell] = float(slot + 1);
+        }
+    }
+    // All queries read the final ring contents for this microbatch. Rows
+    // overwritten by later queries remain available in the host archive.
+    for (uint32_t i = 0; i < batch.n_tokens; ++i) {
+        const uint32_t slot = uint32_t(batch.pos[i]) % rows;
+        writes[i] = slot;
+        const auto & old = mem->qsa_hot_slots[slot];
+        if (old.cell < hot_map->ne[1]) {
+            map[old.cell] = 0.0f;
+        }
+    }
+    for (uint32_t i = 0; i < batch.n_tokens; ++i) {
+        map[current[i]] = float(writes[i] + 1);
+    }
 }
 
 bool llama_memory_hybrid_idx_context::kpool_track() const {
