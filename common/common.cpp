@@ -1471,14 +1471,18 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         auto mparams_dft = common_model_params_to_llama(params_dft);
         auto cparams_dft = common_context_params_to_llama(params_dft);
         const bool extra_is_mtp = params.speculative.uses_mtp_as_primary_drafter();
+        const bool native_mtp = extra_is_mtp && !params.speculative.has_external_mtp_sidecar();
+        const bool require_paged_mtp_gpu = native_mtp && params.kv_pager.uses_paged_attention();
+        if (require_paged_mtp_gpu && !common_speculative_draft_kv_offload(
+                params.speculative.draft.kv_device, params.no_kv_offload)) {
+            throw std::runtime_error(
+                "paged attention with native MTP requires GPU-resident Turbo4 draft K/V");
+        }
         if (extra_is_mtp) {
             const auto mtp_context = common_speculative_mtp_context_params_resolve(
                 0, params.speculative.draft.n_ctx,
-                cparams_dft.n_seq_max, cparams_dft.kv_unified);
-            cparams_dft.n_ctx      = mtp_context.n_ctx;
-            cparams_dft.n_seq_max  = mtp_context.n_seq_max;
-            cparams_dft.kv_unified = mtp_context.kv_unified;
-            cparams_dft.ctx_type   = LLAMA_CONTEXT_TYPE_MTP;
+                cparams_dft.n_seq_max, cparams_dft.kv_unified, native_mtp);
+            common_speculative_mtp_context_params_apply(cparams_dft, mtp_context, nullptr);
         }
         cparams_dft.n_rs_seq = 0;
 
@@ -1487,11 +1491,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         llama_context_params cparams_mtp = cparams_dft;
         const auto mtp_context = common_speculative_mtp_context_params_resolve(
             0, params.speculative.draft.n_ctx,
-            cparams_mtp.n_seq_max, cparams_mtp.kv_unified);
-        cparams_mtp.n_ctx      = mtp_context.n_ctx;
-        cparams_mtp.n_seq_max  = mtp_context.n_seq_max;
-        cparams_mtp.kv_unified = mtp_context.kv_unified;
-        cparams_mtp.ctx_type   = LLAMA_CONTEXT_TYPE_MTP;
+            cparams_mtp.n_seq_max, cparams_mtp.kv_unified, native_mtp);
+        common_speculative_mtp_context_params_apply(cparams_mtp, mtp_context, nullptr);
 
         const common_fit_extra_model extra_mtp = {
             /*.path_model   =*/ params.model.path.c_str(),
@@ -1503,6 +1504,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 ? (uint32_t) params.speculative.draft.n_ctx : 0,
             /*.next         =*/ nullptr,
             /*.optional_if_no_mtp =*/ true,
+            /*.borrows_target_tensors =*/ false,
+            /*.full_target_context =*/ false,
+            /*.required_gpu_layers =*/ require_paged_mtp_gpu ? 2u : 0u,
         };
 
         const common_fit_extra_model extra_dft = {
@@ -1517,6 +1521,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             /*.optional_if_no_mtp =*/ false,
             // EAGLE3/DFlash/DSpark sidecars may omit the embedding and output and need the target to build a context
             /*.borrows_target_tensors =*/ has_draft && (extra_is_mtp || params.speculative.has_target_feature_drafter()),
+            /*.full_target_context =*/ false,
+            /*.required_gpu_layers =*/ require_paged_mtp_gpu ? 2u : 0u,
             /*.target_n_rs_seq_tensor =*/ params.speculative.need_n_rs_seq_tensor(),
         };
 
@@ -1544,9 +1550,11 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             mparams.tensor_buft_overrides = params.tensor_buft_overrides.empty()
                 ? nullptr : params.tensor_buft_overrides.data();
 
-            if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR) {
+            if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR || spec_mtp) {
                 throw std::runtime_error(
-                    "failed to fit parameters to device memory (hard error); retry with -fit off");
+                    spec_mtp
+                        ? "failed to reserve the full native MTP context in device memory"
+                        : "failed to fit parameters to device memory (hard error); retry with -fit off");
             }
         } else {
             // surface the RESOLVED placement: auto-fit decided the real offload count in
@@ -1734,6 +1742,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     // fallback. Rebind the borrowed C pointer after the final policy decision.
     cparams.moe_cache_profile_path = params.moe_cache.profile_path.empty()
         ? nullptr : params.moe_cache.profile_path.c_str();
+    cparams.kv_pager_config = &params.kv_pager;
     llama_context * lctx = llama_init_from_model(model, cparams);
     if (lctx == NULL) {
         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());

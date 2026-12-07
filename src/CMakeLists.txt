@@ -45,6 +45,7 @@ set(LLAMA_CORE_SOURCES
             llama-kv-attention-execution.cpp
             llama-kv-attention-exact.cpp
             llama-kv-pager-config.cpp
+            llama-kv-pager.cpp
             llama-kv-routing-summary.cpp
             llama-kv-routing-retrieval.cpp
             llama-kv-attention-telemetry.cpp
