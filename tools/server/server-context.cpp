@@ -11923,6 +11923,7 @@ private:
                 spec_mtp && !params_base.speculative.has_external_mtp_sidecar());
 
         if (params_base.kv_pager.uses_paged_attention() &&
+                params_base.kv_pager.router != llama_kv_router_mode::qsa &&
                 params_base.speculative.uses_mtp_as_primary_drafter() &&
                 !server_mtp_target_architecture_supported(model_tgt)) {
             char architecture[64] = {};
@@ -13723,7 +13724,8 @@ private:
                 /* reasoning_budget_msg  */ params_base.sampling.reasoning_budget_message,
                 /* media_path            */ params_base.media_path,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
-                /* capture_message_spans */ params_base.kv_pager.mode == llama_kv_pager_mode::selective
+                /* capture_message_spans */ params_base.kv_pager.mode == llama_kv_pager_mode::selective &&
+                                             params_base.kv_pager.router != llama_kv_router_mode::qsa
             };
 
             {
@@ -28896,6 +28898,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
             }
             if (params.kv_pager.mode == llama_kv_pager_mode::selective &&
+                    params.kv_pager.router != llama_kv_router_mode::qsa &&
                     task.params.rendered_user_message_count_present && !task.tokens.has_media() &&
                     task.params.final_user_token_begin < 0) {
                 // Query start zero would make every historical page ineligible.
