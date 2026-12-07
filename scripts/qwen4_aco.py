@@ -171,15 +171,25 @@ def gpu_snapshot():
 def process_snapshot(pid: int | None):
     if pid is None:
         return None
-    status_path = Path(f"/proc/{pid}/status")
-    if not status_path.is_file():
+    proc = Path(f"/proc/{pid}")
+    try:
+        status = (proc / "status").read_text(errors="replace")
+    except OSError:
         return {"pid": pid, "available": False}
     keys = ("VmRSS", "VmHWM", "VmLck", "VmSwap")
     values = {}
-    for line in status_path.read_text(errors="replace").splitlines():
+    for line in status.splitlines():
         key, sep, value = line.partition(":")
         if sep and key in keys:
             values[key] = value.strip()
+    try:
+        io = (proc / "io").read_text()
+    except OSError:
+        io = ""
+    for line in io.splitlines():
+        key, sep, value = line.partition(":")
+        if sep and key in ("read_bytes", "write_bytes"):
+            values[key] = int(value)
     return {"pid": pid, "available": True, **values}
 
 
