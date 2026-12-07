@@ -192,3 +192,32 @@ python3 scripts/qwen4_aco.py benchmark --url http://127.0.0.1:8080 \
 The JSON manifest from `artifacts` hashes
 all four GGUF payloads. Do not treat command generation or a synthetic smoke
 as evidence for the 1M functional/performance gate.
+
+## RTX 4080 validation
+
+The SM89 CUDA build passed the encoded-row and paged Turbo4 checks. The
+following integration test generates a small Qwen4 model, crosses a 256-row
+hot boundary at two selection budgets, compares against resident Turbo4, and
+requires selected cold rows after eviction and slot reuse.
+
+```sh
+LLAMA_TEST_QSA_CUDA=1 ctest --test-dir build-aco \
+  -R '^(test-qwen4-qsa-cuda|test-cuda-fattn-paged-turbo4|test-ggml-get-rows-encoded)$' \
+  --output-on-failure
+```
+
+The pinned Q4_K_M model and Q4_0 sidecar produced these single-run results on
+an RTX 4080. The large profile used 65,536 hot rows, 1,048,576 configured
+positions, a 6,144 MiB expert cache budget and a 64-token microbatch.
+
+| Request | Actual prompt tokens | Output tokens | Prefill | Decode | Device peak |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Empty slot and 1M allocation | 1 | 8 | 2.47 s | 0.62 tok/s | 15,553 MiB |
+| Empty slot beyond the hot boundary | 69,632 | 12 | 513.85 s | 0.93 tok/s | 15,490 MiB |
+| Warm append at the same frontier | 1 new, 69,643 reused | 24 | 0.51 s | 3.12 tok/s | — |
+
+The 69,632-token run returned `ORCHID-47` from a fact near position 2,800
+and accepted four draft proposals. The starter profile also returned the
+expected fact with a 4,096-token prompt and a 1,024-row hot ring. Its trace
+confirmed selected rows were gathered from host RAM. The full 1M prefill and
+near-1M throughput target are separate release gates.
