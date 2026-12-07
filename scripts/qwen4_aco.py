@@ -177,6 +177,9 @@ def gpu_snapshot():
         return None
 
 
+PROCESS_MEMORY_KEYS = ("VmRSS", "VmHWM", "VmLck", "VmSwap", "RssAnon", "RssFile", "RssShmem")
+
+
 def process_snapshot(pid: int | None):
     if pid is None:
         return None
@@ -185,11 +188,10 @@ def process_snapshot(pid: int | None):
         status = (proc / "status").read_text(errors="replace")
     except OSError:
         return {"pid": pid, "available": False}
-    keys = ("VmRSS", "VmHWM", "VmLck", "VmSwap")
     values = {}
     for line in status.splitlines():
         key, sep, value = line.partition(":")
-        if sep and key in keys:
+        if sep and key in PROCESS_MEMORY_KEYS:
             values[key] = value.strip()
     try:
         io = (proc / "io").read_text()
@@ -251,7 +253,7 @@ class ResourceSampler:
                 peak["utilization_gpu_percent_peak"] = max(peak["utilization_gpu_percent_peak"], gpu["utilization_gpu_percent"])
             proc = sample.get("server_process") or {}
             if proc.get("available"):
-                for key in ("VmRSS", "VmHWM", "VmLck", "VmSwap"):
+                for key in PROCESS_MEMORY_KEYS:
                     value_kib = numeric_kib(proc.get(key))
                     if value_kib is not None:
                         process_peak[key + "_peak_kib"] = max(process_peak.get(key + "_peak_kib", 0), value_kib)

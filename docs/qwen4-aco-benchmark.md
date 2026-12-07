@@ -151,7 +151,8 @@ share its arrival timestamp and the artifact records that timing resolution.
 Prompt progress does not count as the first generated token. Resource
 sampling is separately opt-in with `--sample-resources --server-pid PID`; it
 samples whole-device GPU memory/utilization and that server process's RSS,
-high-water RSS, locked memory, and swap once per second by default. Set
+high-water RSS, anonymous/file-backed/shared RSS, locked memory, and swap
+once per second by default. Set
 `--sampler-interval` to adjust the period. The resulting samples and observed
 peaks are saved in the run artifact. The sampler is off by default; it adds
 subprocess and `/proc` reads while the request runs.
@@ -240,7 +241,8 @@ LLAMA_TEST_QSA_CUDA=1 ctest --test-dir build-aco \
 ```
 
 The pinned Q4_K_M model and Q4_0 sidecar produced these single-run results on
-an RTX 4080. The large profile used 65,536 hot rows, 1,048,576 configured
+an RTX 4080 with build `77b226cc7`. The host raw-key smoke used build
+`c1b52ae12`. The large profile used 65,536 hot rows, 1,048,576 configured
 positions, a 6,144 MiB expert cache budget and a 64-token microbatch.
 
 | Request | Actual prompt tokens | Output tokens | Prefill | Decode | Device peak |
