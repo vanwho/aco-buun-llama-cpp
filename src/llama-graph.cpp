@@ -1325,12 +1325,14 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
         selected_metadata = metadata;
     }
 
-    if (!direct) {
+    if (!direct && self_kq_mask != nullptr) {
         res &= can_reuse_kq_mask(self_kq_mask, mctx, params.ubatch, params.cparams,
                 selected ? (packed ? packed_row_capacity
                                    : (dense ? uint32_t(GGML_PAD(params.kv_attention_metadata.get_n_kv(),
                                                VBR_GENERATION_PAGE_CELLS))
                                             : params.kv_attention_metadata.get_n_kv())) : 0);
+    } else if (!direct && params.tree_mask && params.tree_mask->active) {
+        return false;
     }
     if (selected && !direct && !dense && !packed) {
         res &= self_selected_idxs != nullptr;
