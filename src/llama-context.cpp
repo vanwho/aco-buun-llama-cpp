@@ -3062,6 +3062,9 @@ llama_kv_attention_execution_decision llama_context::prepare_kv_attention_graph(
         }
         return reserved;
     };
+    if (kv_pager.router == llama_kv_router_mode::qsa) {
+        return prepare_kv_attention({}, phase, representation_epoch, shape_epoch, false, empty_scratch);
+    }
     if (kv_pager.mode == llama_kv_pager_mode::exact) {
         kv_attention_execution.set_exact_graph_plan(nullptr);
         kv_attention_execution.metrics_mutable().record_exact_ledger({});
@@ -10979,6 +10982,7 @@ llama_live_memory_breakdown llama_context::live_memory_breakdown() const {
         if (auto * hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
             add_attention(hybrid_idx->get_mem_attn()->memory_breakdown());
             add_attention(hybrid_idx->index_memory_breakdown());
+            add_attention(hybrid_idx->qsa_hot_memory_breakdown());
             add_recurrent(hybrid_idx->get_mem_recr()->memory_breakdown());
         } else if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
             add_attention(hybrid->get_mem_attn()->memory_breakdown());

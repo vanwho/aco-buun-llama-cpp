@@ -697,13 +697,24 @@ void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
     auto mb = llama_memory_hybrid::memory_breakdown();
-    if (qsa_hot_buffer) {
-        mb[ggml_backend_buffer_get_type(qsa_hot_buffer.get())] += ggml_backend_buffer_get_size(qsa_hot_buffer.get());
+    for (const auto & [buft, bytes] : qsa_hot_memory_breakdown()) {
+        mb[buft] += bytes;
     }
     for (const auto & [buft, bytes] : index_memory_breakdown()) {
         mb[buft] += bytes;
     }
     return mb;
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::qsa_hot_memory_breakdown() const {
+    if (!qsa_hot_buffer) {
+        return {};
+    }
+    auto * buft = ggml_backend_buffer_get_type(qsa_hot_buffer.get());
+    const size_t size = hparams_idx.no_alloc
+            ? ggml_backend_alloc_ctx_tensors_from_buft_size(qsa_hot_ctx.get(), buft)
+            : ggml_backend_buffer_get_size(qsa_hot_buffer.get());
+    return {{buft, size}};
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::index_memory_breakdown() const {
