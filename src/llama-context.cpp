@@ -2956,8 +2956,9 @@ void llama_context::synchronize() {
 
     const bool kv_attention_wait = kv_attention_execution.in_flight_graphs() != 0;
     const bool pager_progress = pager_trace;
+    const int64_t wait_start_us = ggml_time_us();
+    int64_t backend_wait_us = 0;
     if (!is_synchronized || kv_attention_wait) {
-        const int64_t wait_start_us = ggml_time_us();
         if (kv_attention_wait) {
             kv_attention_execution.record_wait();
         }
@@ -2974,7 +2975,7 @@ void llama_context::synchronize() {
         if (dtr_every > 0) {
             g_dtr_sync_us += ggml_time_us() - t_sync_us;
         }
-        const int64_t backend_wait_us = std::max<int64_t>(0, ggml_time_us() - wait_start_us);
+        backend_wait_us = std::max<int64_t>(0, ggml_time_us() - wait_start_us);
         if (pager_progress) {
             LLAMA_LOG_INFO("kv-pager-progress stage=graph-sync-complete graphs=%zu elapsed_us=%" PRId64 "\n",
                     kv_attention_execution.in_flight_graphs(), backend_wait_us);
@@ -3111,7 +3112,7 @@ void llama_context::synchronize() {
     if (llama_context_hotpath_profile_enabled()) {
         const int64_t total_fence_us = std::max<int64_t>(
                 0, ggml_time_us() - wait_start_us);
-        LLAMA_LOG_INFO("hotpath stage=context_fence phase=%s queued_tokens=%u "
+        LLAMA_LOG_INFO("hotpath stage=context_fence phase=%s queued_tokens=%" PRId64 " "
                 "prefill_pages_admitted=%u in_flight=%d backend_wait_us=%" PRId64
                 " retained_state_us=%" PRId64 " total_us=%" PRId64 "\n",
                 llama_kv_attention_execution_phase_name(kv_attention_execution.phase()),
@@ -8828,13 +8829,22 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
     dtr_mark(DTR_MEM);
 
     llama_memory_context_ptr mctx;
+    // Host EXL3 experts reach the expert cache only in cache-sized ubatches. Below
+    // this prompt length that beats copying each ubatch's selected experts to the GPU.
+    // Pooled embeddings need the whole sequence in one ubatch, and recurrent rollback
+    // keeps the trailing 1 + n_rs_seq tokens of a sequence together.
+    const bool pooled = cparams.embeddings && cparams.pooling_type != LLAMA_POOLING_TYPE_NONE;
+    const uint32_t n_ubatch = moe_cache_prompt_ubatch > cparams.n_rs_seq + 1 && cparams.causal_attn &&
+            !pooled && n_tokens_all <= moe_cache_prompt_tokens
+        ? std::min(cparams.n_ubatch, moe_cache_prompt_ubatch) : cparams.n_ubatch;
+
     const bool bounded_pager_prefill = n_tokens_all > 1 &&
             (kv_pager.mode == llama_kv_pager_mode::selective ||
              kv_pager.mode == llama_kv_pager_mode::exact);
     const uint32_t memory_ubatch = bounded_pager_prefill
-        ? prefill_ubatch_size(cparams.n_ubatch) : cparams.n_ubatch;
+        ? prefill_ubatch_size(n_ubatch) : n_ubatch;
     const auto prefill_plan = llama_kv_attention_prefill_batch_plan_make(
-            cparams.n_ubatch,
+            n_ubatch,
             bounded_pager_prefill && kv_pager_owner
                 ? kv_pager_owner->snapshot().physical_page_count : 0,
             bounded_pager_prefill && kv_pager_owner
@@ -8858,15 +8868,6 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
         LLAMA_LOG_INFO("%s: bounded pager prefill ubatch=%u (configured=%u)\n",
                 __func__, memory_ubatch, cparams.n_ubatch);
     }
-
-    // Host EXL3 experts reach the expert cache only in cache-sized ubatches. Below
-    // this prompt length that beats copying each ubatch's selected experts to the GPU.
-    // Pooled embeddings need the whole sequence in one ubatch, and recurrent rollback
-    // keeps the trailing 1 + n_rs_seq tokens of a sequence together.
-    const bool pooled = cparams.embeddings && cparams.pooling_type != LLAMA_POOLING_TYPE_NONE;
-    const uint32_t n_ubatch = moe_cache_prompt_ubatch > cparams.n_rs_seq + 1 && cparams.causal_attn &&
-            !pooled && n_tokens_all <= moe_cache_prompt_tokens
-        ? std::min(cparams.n_ubatch, moe_cache_prompt_ubatch) : cparams.n_ubatch;
 
     while (true) {
         mctx = memory->init_batch(*balloc, memory_ubatch, output_all);
