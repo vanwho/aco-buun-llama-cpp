@@ -1107,6 +1107,7 @@ llama_model_qwen4exp::graph::qsa_selection llama_model_qwen4exp::graph::build_qs
         ggml_tensor *                           kq_mask,
         int *                                   sections,
         bool                                    gather,
+        bool                                    kv_only,
         int                                     il) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
@@ -1153,6 +1154,9 @@ llama_model_qwen4exp::graph::qsa_selection llama_model_qwen4exp::graph::build_qs
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    if (kv_only) {
+        return {};
+    }
     // Preserve the fork's all-cell shortcut, but keep both raw and pooled
     // index writes live so a later sparse graph can reuse this history.
     // The budget, not the currently padded pool count, decides whether every
@@ -1399,6 +1403,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
+    const bool kv_only = il == (int) hparams.n_layer() && n_outputs == 0 &&
+            !cparams.embeddings && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
+
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr &&
                      hparams.dsv4_compress_ratios[il] > 0;
@@ -1407,7 +1414,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     if (qsa) {
         ggml_tensor * kq_mask = inp->get_kq_mask();
         const bool gather = cparams.flash_attn && 4*kq_mask->ne[1]*inp_kpool->n_sel < inp->mctx->get_n_kv();
-        sel = build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, kq_mask, sections, gather, il);
+        sel = build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, kq_mask, sections, gather, kv_only, il);
     }
 
     // Qwen3Next uses a single Q projection that outputs query + gate
@@ -1463,8 +1470,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     if (sel.mask || sel.rows) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
     } else {
-        const bool kv_only = il == (int) hparams.n_layer() && n_outputs == 0 &&
-            !cparams.embeddings && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
         cur = build_attn(inp,
                     nullptr, nullptr, nullptr,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il, nullptr, kv_only);

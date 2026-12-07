@@ -2684,6 +2684,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * kq_mask,
                             int * sections,
                            bool   gather,
+                           bool   kv_only,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(

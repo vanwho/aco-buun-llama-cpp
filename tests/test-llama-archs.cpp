@@ -3917,6 +3917,23 @@ static void test_qwen4_mtp_sidecar_contract(const size_t seed, bool indexed) {
                 llama_get_memory(recovery_draft.get()), 0) == 3);
     }
 
+    struct draft_index_trace {
+        bool raw_key = false;
+        bool score = false;
+    } index_trace;
+    if (indexed) {
+        ctx_params.cb_eval_user_data = &index_trace;
+        ctx_params.cb_eval = [](ggml_tensor * tensor, bool ask, void * data) {
+            if (ask) {
+                auto & trace = *static_cast<draft_index_trace *>(data);
+                const std::string_view name = ggml_get_name(tensor);
+                trace.raw_key |= name.find("indexer_k_raw") != std::string_view::npos;
+                trace.score |= name.find("indexer_score") != std::string_view::npos;
+            }
+            return !ask;
+        };
+    }
+
     llama_context_ptr ctx(llama_init_from_model(model.get(), ctx_params));
     if (!ctx) {
         throw std::runtime_error("failed to create synthetic Qwen4 MTP context");
@@ -4001,8 +4018,10 @@ static void test_qwen4_mtp_sidecar_contract(const size_t seed, bool indexed) {
             common_batch_clear(batch);
             common_batch_add(batch, token, pos, { 0 }, output);
             std::copy(hidden.begin(), hidden.end(), batch.embd);
+            index_trace = {};
             GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
             llama_synchronize(ctx.get());
+            GGML_ASSERT(index_trace.raw_key && index_trace.score == output);
         };
 
         // Fill more complete pools than the selector can keep. The last two
