@@ -8,7 +8,8 @@ unless those actions are explicitly requested.
 
 ```sh
 cmake -S . -B build-aco -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DLLAMA_BUILD_TESTS=ON
+  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DLLAMA_BUILD_TESTS=ON \
+  -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
 cmake --build build-aco --target llama-server test-llama-archs \
   test-cuda-fattn-paged-turbo4 test-ggml-get-rows-encoded
 ```
