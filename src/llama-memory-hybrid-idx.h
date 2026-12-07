@@ -83,6 +83,7 @@ public:
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    std::map<ggml_backend_buffer_type_t, size_t> index_memory_breakdown() const;
 
     // state write/load
 
@@ -122,12 +123,18 @@ private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
     void state_drop(llama_seq_id seq_id);
+    void clear_index(bool data);
+    void init_compact_index(const llama_model & model, uint32_t kv_size, const layer_filter_cb & filter_idx);
 
     // the indexer cache holds one key head per layer, so it needs its own hparams:
     // llama_kv_cache keeps a reference to what it is given
     llama_hparams hparams_idx;
 
+    const bool compact_index;
     const std::unique_ptr<llama_kv_cache> mem_idx;
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> compact_pool_buffers;
+    std::vector<ggml_tensor *> compact_pool_layers;
+    uint32_t compact_pool_count = 0;
     std::unique_ptr<kpool_layout> kpool_lay;
 
     struct qsa_hot_cell {
@@ -158,7 +165,7 @@ public:
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * compact, int64_t n_embd);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
@@ -207,8 +214,9 @@ public:
     std::pair<ggml_tensor *, ggml_tensor *> get_qsa_hot_layer(int32_t il) const;
     void set_input_qsa_hot(ggml_tensor * write_idxs, ggml_tensor * hot_map) const;
 
+    bool uses_compact_index() const;
     uint32_t get_n_kpool() const;
-    uint32_t get_n_kpool_new() const;
+    uint32_t get_n_kpool_new(uint32_t reserve_tokens = 0) const;
     bool get_kpool_partial_share() const; // whether pools of different sequences overlap, see kpool_state
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,

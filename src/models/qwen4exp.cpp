@@ -1090,7 +1090,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_build_forward_expand(gf, inp->pool_mask);
 
     inp->n_kv  = mctx_idx->get_n_kv();
-    inp->n_new = mctx_hyb->get_n_kpool_new();
+    inp->n_new = mctx_hyb->get_n_kpool_new(n_tokens);
     inp->hot_rows = mctx_hyb->get_qsa_hot_rows();
     if (inp->hot_rows != 0) {
         inp->hot_write_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
@@ -1139,9 +1139,15 @@ llama_model_qwen4exp::graph::qsa_selection llama_model_qwen4exp::graph::build_qs
             model.layers[il].index_k_proj_s, model.layers[il].index_k_proj_in_s);
     cb(k_raw, "indexer_k_raw", il);
 
-    ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
-    ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
-    ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
+    ggml_tensor * keys = k_raw;
+    int64_t storage_width = idx_dim;
+    if (!mctx_hyb->uses_compact_index()) {
+        auto * pzero = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
+        keys = ggml_concat(ctx0, k_raw, pzero, 0);
+        storage_width *= 2;
+    }
+    keys = ggml_reshape_3d(ctx0, keys, storage_width, 1, n_tokens);
+    ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, keys, inp_kpool->k_idxs, il));
 
     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);

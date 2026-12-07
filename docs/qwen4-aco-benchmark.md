@@ -49,6 +49,19 @@ loaded CUDA library versions, startup log and machine inventory beside each
 run. Compare matched weights first, then compare the profiles with and without
 MTP to report its separate latency and memory cost.
 
+## Experimental compact resident index
+
+Set `LLAMA_QWEN4_COMPACT_INDEX=1` to try compact F16 index storage with a
+single-sequence, ratio-four Qwen4 context. The startup log reports its separate
+pooled-key allocation. Each indexed layer retains one raw key per logical KV
+row and stores one pooled key per complete four-row group. At 65,536 positions
+this uses 16 MiB for raw keys and 4 MiB for representatives per indexed layer,
+plus one scratch row. Tensor split requires the native layout.
+
+Compact checkpoints store raw index keys and a layout marker. They restore into
+the same compact mode, which rebuilds representatives from the restored raw
+keys. Older checkpoints use the native packed layout.
+
 ## Prompt and empty-slot gate
 
 Supply a deterministic JSON array of token IDs as `{"tokens": [...]}` or a

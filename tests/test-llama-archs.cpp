@@ -1532,7 +1532,7 @@ static void test_qwen4_indexed_cache_admission(const size_t seed) {
 
         const auto attn    = memory->get_mem_attn()->memory_breakdown();
         const auto recurrent = memory->get_mem_recr()->memory_breakdown();
-        const auto index   = memory->get_mem_idx()->memory_breakdown();
+        const auto index   = memory->index_memory_breakdown();
         const auto managed = memory->memory_breakdown_vbr_managed();
         const auto fixed   = memory->memory_breakdown_fixed();
         const auto total   = memory->memory_breakdown();

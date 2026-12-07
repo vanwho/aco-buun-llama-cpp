@@ -10978,9 +10978,7 @@ llama_live_memory_breakdown llama_context::live_memory_breakdown() const {
         // the duplicate walk or subtraction-based classification.
         if (auto * hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
             add_attention(hybrid_idx->get_mem_attn()->memory_breakdown());
-            if (hybrid_idx->get_mem_idx() != nullptr) {
-                add_attention(hybrid_idx->get_mem_idx()->memory_breakdown());
-            }
+            add_attention(hybrid_idx->index_memory_breakdown());
             add_recurrent(hybrid_idx->get_mem_recr()->memory_breakdown());
         } else if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
             add_attention(hybrid->get_mem_attn()->memory_breakdown());
