@@ -114,9 +114,9 @@ def launch_args(profile: str, model_dir: Path, binary: str, port: int,
 def launch(args: argparse.Namespace) -> int:
     argv = launch_args(args.profile, Path(args.model_dir).expanduser().resolve(), args.server, args.port,
                        args.moe_cache, args.ubatch)
-    print(shlex.join(argv))
+    print(shlex.join(argv), flush=True)
     if args.execute:
-        return subprocess.call(argv)
+        os.execvpe(argv[0], argv, os.environ)
     return 0
 
 
