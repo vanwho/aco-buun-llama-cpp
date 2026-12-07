@@ -3536,17 +3536,44 @@ static file_ptr make_qwen4_mtp_sidecar(
     if (shared_target_tensors) {
         saver.add_kv(LLM_KV_NEXTN_SHARED_TARGET_TENSORS, true);
     }
+    const auto & draft = source->layers[1];
+    const std::array<ggml_tensor *, 4> split_hc = {
+        draft.hc_attn_down, draft.hc_attn_inject, draft.hc_ffn_down, draft.hc_ffn_inject,
+    };
     for (const auto & entry : llama_internal_get_tensor_map(source.get())) {
         if (entry.first.rfind("blk.0.", 0) == 0 ||
                 entry.first.rfind("output_hc_", 0) == 0 ||
                 (shared_target_tensors &&
                     (entry.first == "token_embd.weight" || entry.first == "output.weight")) ||
+                (indexed && std::find(split_hc.begin(), split_hc.end(), entry.second) != split_hc.end()) ||
                 (omit_tensor != nullptr && entry.first == omit_tensor)) {
             continue;
         }
         saver.add_tensor(entry.second);
     }
+    ggml_context_ptr merged_hc_ctx;
     if (indexed) {
+        // Public indexed sidecars merge the low-rank and injection projections.
+        // Exercise their strided activation views with the multi-token fixture.
+        size_t merged_bytes = 2*ggml_tensor_overhead();
+        for (const auto * weight : split_hc) {
+            GGML_ASSERT(weight != nullptr);
+            merged_bytes += GGML_PAD(ggml_nbytes(weight), 64u);
+        }
+        merged_hc_ctx.reset(ggml_init({ merged_bytes, nullptr, false }));
+        GGML_ASSERT(merged_hc_ctx != nullptr);
+        const auto append_merged = [&](const char * name, const ggml_tensor * down, const ggml_tensor * inject) {
+            GGML_ASSERT(down->type == inject->type && down->ne[0] == inject->ne[0]);
+            auto * combined = ggml_new_tensor_2d(merged_hc_ctx.get(), down->type,
+                    down->ne[0], down->ne[1] + inject->ne[1]);
+            ggml_set_name(combined, name);
+            std::memcpy(combined->data, down->data, ggml_nbytes(down));
+            std::memcpy((uint8_t *) combined->data + ggml_nbytes(down), inject->data, ggml_nbytes(inject));
+            saver.add_tensor(combined);
+        };
+        append_merged("blk.1.hc_attn_down_inject.weight", draft.hc_attn_down, draft.hc_attn_inject);
+        append_merged("blk.1.hc_ffn_down_inject.weight", draft.hc_ffn_down, draft.hc_ffn_inject);
+
         // The metadata-only model callback omits optional draft index weights.
         // Reuse the seeded trunk index tensors under their draft tensor names.
         const auto & trunk = source->layers[0];
