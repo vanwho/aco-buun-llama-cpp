@@ -1370,7 +1370,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
         int                       il) {
     const auto * mctx_cur = inp->mctx;
 
-    const auto * kq = inp->get_kq_mask();
+    auto * kq = inp->get_kq_mask();
     const int64_t width    = sel.rows->ne[0];
     const int64_t n_tps    = kq ? kq->ne[1] : ubatch.n_tokens;
     const int64_t n_stream = kq ? kq->ne[3] : 1;
