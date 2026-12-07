@@ -3412,18 +3412,21 @@ static void test_qwen35_mtp_d2t_contract(const size_t seed) {
     printf("Qwen3.5 MTP d2t loader/graph contract test PASSED\n");
 }
 
-static gguf_context_ptr get_qwen4_mtp_gguf_ctx(uint32_t n_nextn = 1) {
+static gguf_context_ptr get_qwen4_mtp_gguf_ctx(uint32_t n_nextn = 1, bool indexed = false) {
     gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
     llama_model_saver metadata(LLM_ARCH_QWEN4EXP, gguf_ctx.get());
 
     // The ordinary fixture has two trunk blocks. Reinterpret the second as the
-    // single dense MTP block and pin its lack of QSA compression in metadata.
+    // single MTP block. Cover both the dense and indexed draft cache layouts.
     // This fixture exercises MTP rather than PLE, so remove the inherited PLE
     // layer before making the sole target block full attention.
     GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "qwen4exp.ple.layers") >= 0);
     metadata.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, n_nextn);
     metadata.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(1));
-    metadata.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>({ 4, 0 }));
+    metadata.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>({ 4, indexed ? 4u : 0u }));
+    if (indexed) {
+        metadata.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, uint32_t(8));
+    }
     return gguf_ctx;
 }
 
@@ -3431,13 +3434,14 @@ static file_ptr make_qwen4_mtp_sidecar(
         const size_t seed,
         std::vector<float> & target_h,
         const char * omit_tensor = nullptr,
-        bool shared_target_tensors = false) {
+        bool shared_target_tensors = false,
+        bool indexed = false) {
     file_ptr file = make_test_tmpfile();
     if (!file) {
         return file;
     }
 
-    gguf_context_ptr source_gguf = get_qwen4_mtp_gguf_ctx();
+    gguf_context_ptr source_gguf = get_qwen4_mtp_gguf_ctx(1, indexed);
     llama_model_params source_params = llama_model_default_params();
     source_params.progress_callback = silent_model_load_progress;
     source_params.load_mtp = true;
@@ -3518,6 +3522,19 @@ static file_ptr make_qwen4_mtp_sidecar(
         }
         saver.add_tensor(entry.second);
     }
+    if (indexed) {
+        // The metadata-only model callback omits optional draft index weights.
+        // Reuse the seeded trunk index tensors under their draft tensor names.
+        const auto & trunk = source->layers[0];
+        for (const ggml_tensor * weight : { trunk.index_q_proj, trunk.index_k_proj,
+                trunk.index_q_norm, trunk.index_k_norm }) {
+            GGML_ASSERT(weight != nullptr);
+            ggml_tensor draft_weight = *weight;
+            GGML_ASSERT(std::string(draft_weight.name).rfind("blk.0.indexer.", 0) == 0);
+            draft_weight.name[4] = '1';
+            saver.add_tensor(&draft_weight);
+        }
+    }
     saver.save(file.get());
     fflush(file.get());
     rewind(file.get());
@@ -3586,7 +3603,7 @@ static file_ptr make_qwen4_mtp_combined(
     return file;
 }
 
-static void test_qwen4_mtp_sidecar_contract(const size_t seed) {
+static void test_qwen4_mtp_sidecar_contract(const size_t seed, bool indexed) {
     {
         llama_hparams predicate_hparams = {};
         predicate_hparams.n_layer_nextn = 1;
@@ -3669,7 +3686,7 @@ static void test_qwen4_mtp_sidecar_contract(const size_t seed) {
     }
 
     std::vector<float> target_h;
-    file_ptr file = make_qwen4_mtp_sidecar(seed, target_h);
+    file_ptr file = make_qwen4_mtp_sidecar(seed, target_h, nullptr, false, indexed);
     if (!file) {
         printf("Qwen4 MTP sidecar contract test SKIPPED (tmpfile unavailable)\n");
         return;
@@ -3704,8 +3721,8 @@ static void test_qwen4_mtp_sidecar_contract(const size_t seed) {
     GGML_ASSERT(model->layers[1].nextn.hc_head_norm != nullptr);
     GGML_ASSERT(model->layers[1].nextn.hc_head_down != nullptr);
     GGML_ASSERT(model->layers[1].nextn.hc_head_up != nullptr);
-    GGML_ASSERT(model->layers[1].index_q_proj == nullptr);
-    GGML_ASSERT(model->layers[1].index_k_proj == nullptr);
+    GGML_ASSERT((model->layers[1].index_q_proj != nullptr) == indexed);
+    GGML_ASSERT((model->layers[1].index_k_proj != nullptr) == indexed);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
@@ -3761,7 +3778,7 @@ static void test_qwen4_mtp_sidecar_contract(const size_t seed) {
     // the exact target tensor objects without allocating duplicate weights.
     std::vector<float> shared_target_h;
     file_ptr shared_file = make_qwen4_mtp_sidecar(
-            seed, shared_target_h, nullptr, /* shared_target_tensors = */ true);
+            seed, shared_target_h, nullptr, /* shared_target_tensors = */ true, indexed);
     GGML_ASSERT(shared_file != nullptr);
     llama_model_params detached_shared_params = model_params;
     llama_model_ptr detached_shared(llama_model_load_from_file_ptr(
@@ -3880,7 +3897,7 @@ static void test_qwen4_mtp_sidecar_contract(const size_t seed) {
     if (!ctx) {
         throw std::runtime_error("failed to create synthetic Qwen4 MTP context");
     }
-    GGML_ASSERT(dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get())) == nullptr);
+    GGML_ASSERT((dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get())) != nullptr) == indexed);
     GGML_ASSERT(llama_get_ctx_other(ctx.get()) == target_ctx.get());
     GGML_ASSERT(!llama_memory_has_shared_cells(llama_get_memory(ctx.get())));
     GGML_ASSERT(llama_n_ctx(ctx.get()) >= 8);
@@ -3912,7 +3929,7 @@ static void test_qwen4_mtp_sidecar_contract(const size_t seed) {
     GGML_ASSERT(strcmp(ggml_get_name(eh_concat->src[1]), "mtp_hnorm-1") == 0);
     GGML_ASSERT(ggml_graph_get_tensor(gf, "mtp_hc_attn_pre-1") != nullptr);
     GGML_ASSERT(ggml_graph_get_tensor(gf, "mtp_hc_head") != nullptr);
-    GGML_ASSERT(ggml_graph_get_tensor(gf, "indexer_k_raw-1") == nullptr);
+    GGML_ASSERT((ggml_graph_get_tensor(gf, "indexer_k_raw-1") != nullptr) == indexed);
     GGML_ASSERT(ggml_graph_get_tensor(gf, "result_output") != nullptr);
     ggml_tensor * draft_h_graph = ggml_graph_get_tensor(gf, "h_nextn");
     GGML_ASSERT(draft_h_graph != nullptr);
@@ -3954,6 +3971,48 @@ static void test_qwen4_mtp_sidecar_contract(const size_t seed) {
             GGML_ASSERT(std::isfinite(next_h[i]));
         }
     }
+    if (indexed) {
+        const int32_t vocab_size = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const auto decode_draft = [&](llama_pos pos, llama_token token, const std::vector<float> & hidden, bool output) {
+            common_batch_clear(batch);
+            common_batch_add(batch, token, pos, { 0 }, output);
+            std::copy(hidden.begin(), hidden.end(), batch.embd);
+            GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+            llama_synchronize(ctx.get());
+        };
+
+        // Fill more complete pools than the selector can keep. The last two
+        // proposal positions complete a pool and then start a new one.
+        for (llama_pos pos = 1; pos < 11; ++pos) {
+            decode_draft(pos, 5 + pos % 4, target_h, false);
+        }
+        const auto propose_twice = [&]() {
+            std::vector<float> values;
+            std::vector<float> hidden = target_h;
+            llama_token token = 9;
+            for (llama_pos pos = 11; pos <= 12; ++pos) {
+                decode_draft(pos, token, hidden, true);
+                const float * logits = llama_get_logits_ith(ctx.get(), 0);
+                const float * next_h = llama_get_embeddings_nextn_ith(ctx.get(), 0);
+                GGML_ASSERT(logits != nullptr && next_h != nullptr);
+                GGML_ASSERT(std::all_of(logits, logits + vocab_size, [](float x) { return std::isfinite(x); }));
+                GGML_ASSERT(std::all_of(next_h, next_h + hidden.size(), [](float x) { return std::isfinite(x); }));
+                values.insert(values.end(), logits, logits + vocab_size);
+                values.insert(values.end(), next_h, next_h + hidden.size());
+                token = std::max_element(logits, logits + vocab_size) - logits;
+                hidden.assign(next_h, next_h + hidden.size());
+            }
+            return values;
+        };
+        const auto expected = propose_twice();
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 11, -1));
+        GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 10);
+        const auto replayed = propose_twice();
+        GGML_ASSERT(expected.size() == replayed.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            GGML_ASSERT(std::abs(expected[i] - replayed[i]) < 1e-5f);
+        }
+    }
     llama_batch_free(batch);
 
     // The three NextN input tensors are mandatory. A missing hidden-state norm
@@ -3971,7 +4030,7 @@ static void test_qwen4_mtp_sidecar_contract(const size_t seed) {
             llama_model_load_from_file_ptr(incomplete_mixer.get(), model_params));
     GGML_ASSERT(incomplete_mixer_model == nullptr);
 
-    printf("Qwen4 MTP standalone sidecar/target handoff contract test PASSED\n");
+    printf("Qwen4 MTP standalone %s sidecar/target handoff contract test PASSED\n", indexed ? "indexed" : "dense");
 }
 
 static std::vector<float> get_logits(
@@ -4875,7 +4934,8 @@ int main(int argc, char ** argv) {
             test_qwen4_ple_recurrent_resize(seed);
             test_qwen4_indexed_cache_admission(seed);
             test_qwen4_vbr_cuda(seed);
-            test_qwen4_mtp_sidecar_contract(seed);
+            test_qwen4_mtp_sidecar_contract(seed, false);
+            test_qwen4_mtp_sidecar_contract(seed, true);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
