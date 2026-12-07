@@ -4583,7 +4583,8 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     llama_kv_attention_telemetry * kv_attention_telemetry = nullptr,
     bool dense_attention = false,
     bool packed_attention = false,
-    llama_kv_attention_packed_cache * packed_cache = nullptr) {
+    llama_kv_attention_packed_cache * packed_cache = nullptr,
+    bool native_sparse_mask = false) {
 
     struct packed_graph_build_guard {
         const llama_kv_cache_context * mctx;
@@ -5227,7 +5228,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
             }
         }
 
-        if (!inp->direct_attention) {
+        if (!inp->direct_attention && !native_sparse_mask) {
             inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams,
                     inp->selected_attention
                         ? (inp->packed_attention ? inp->packed_row_capacity
@@ -6465,7 +6466,7 @@ ggml_tensor * llm_graph_context::build_rwkv_token_shift_store(
     );
 }
 
-llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
+llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid(bool native_sparse_mask) const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
@@ -6482,7 +6483,8 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
             kv_attention_metrics, kv_attention_telemetry,
             kv_attention_route == llama_kv_attention_execution_route::selected_dense,
             kv_attention_route == llama_kv_attention_execution_route::selected_packed,
-            kv_attention_packed_cache);
+            kv_attention_packed_cache,
+            native_sparse_mask && !hparams.use_alibi && !(tree_mask && tree_mask->active));
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 

@@ -835,11 +835,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     cb(inpL, "model.input_embed", -1);
     ggml_build_forward_expand(gf, inpL);
 
-    auto * inp = build_inp_mem_hybrid();
-
-    // qwen4exp always builds llama_memory_hybrid_idx, so this downcast is safe
-    // the indexer cache inside it is absent when the GGUF has no indexer tensors
-    const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
+    // Qwen4 builds indexed hybrid memory even for GGUFs without an indexer.
+    const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(mctx);
+    auto * inp = build_inp_mem_hybrid(mctx_hyb->get_qsa_hot_rows() != 0);
 
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
     if (mctx_idx) {
@@ -1374,8 +1372,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
 
     const auto * kq = inp->get_kq_mask();
     const int64_t width    = sel.rows->ne[0];
-    const int64_t n_tps    = kq->ne[1];
-    const int64_t n_stream = kq->ne[3];
+    const int64_t n_tps    = kq ? kq->ne[1] : ubatch.n_tokens;
+    const int64_t n_stream = kq ? kq->ne[3] : 1;
     ggml_tensor * top_k = ggml_reshape_4d(ctx0, sel.rows, width, n_tps, 1, n_stream);
     const int64_t n_q      = n_tps*n_stream;
 
@@ -1456,17 +1454,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
         k_sel = ggml_turbo_wht(ctx0, k_sel, 1);
     }
 
-    // Gather the ordinary causal/reachability mask at the same selected cells.
-    ggml_tensor * kq_mask = inp->get_kq_mask();
-    GGML_ASSERT(kq_mask->nb[3] == kq_mask->nb[1]*n_tps);
-
-    if (!qsa_mask_cells || qsa_mask_cells->view_src != kq_mask) {
-        qsa_mask_cells = ggml_view_3d(ctx0, kq_mask, 1, n_kv, n_q, kq_mask->nb[0], kq_mask->nb[1], 0);
+    // The QSA pool visibility and tail enforce causality for contiguous text.
+    // Native multi-stream and tree graphs also carry their ordinary KQ mask.
+    ggml_tensor * causal = nullptr;
+    if (kq) {
+        GGML_ASSERT(kq->nb[3] == kq->nb[1]*n_tps);
+        if (!qsa_mask_cells || qsa_mask_cells->view_src != kq) {
+            qsa_mask_cells = ggml_view_3d(ctx0, kq, 1, n_kv, n_q, kq->nb[0], kq->nb[1], 0);
+        }
+        GGML_ASSERT(qsa_mask_cells->ne[1] == n_kv && qsa_mask_cells->ne[2] == n_q);
+        auto * idx_query = ggml_reshape_3d(ctx0, top_k, width, n_q, 1);
+        causal = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, qsa_mask_cells, idx_query), width, n_q);
     }
-    GGML_ASSERT(qsa_mask_cells->ne[1] == n_kv && qsa_mask_cells->ne[2] == n_q);
-    ggml_tensor * idx_query = ggml_reshape_3d(ctx0, top_k, width, n_q, 1);
-    ggml_tensor * causal = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, qsa_mask_cells, idx_query), width, n_q);
-    ggml_tensor * mask = ggml_add(ctx0, causal, ggml_log(ctx0, archive_live));
+    const auto selected_mask = [&](ggml_tensor * live) {
+        auto * bias = ggml_log(ctx0, live);
+        return causal ? ggml_add(ctx0, causal, bias) : bias;
+    };
+    ggml_tensor * mask = selected_mask(archive_live);
     int64_t packed_width = width;
     if (mixed) {
         const auto [hot_k, hot_v] = inp_kpool->mctx->get_qsa_hot_layer(il);
@@ -1476,7 +1480,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
                 v_all->ne[0], v_all->ne[1], width, n_q);
         k_sel = ggml_concat(ctx0, hot_k_sel, k_sel, 2);
         v_sel = ggml_concat(ctx0, hot_v_sel, v_sel, 2);
-        mask = ggml_concat(ctx0, ggml_add(ctx0, causal, ggml_log(ctx0, hot_live)), mask, 0);
+        mask = ggml_concat(ctx0, selected_mask(hot_live), mask, 0);
         packed_width *= 2;
     }
     mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, mask, packed_width, 1, 1, n_q), GGML_TYPE_F16);
