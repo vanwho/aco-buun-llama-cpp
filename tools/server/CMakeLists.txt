@@ -142,6 +142,7 @@ if (LLAMA_BUILD_TESTS)
     add_test(NAME test-server-prompt-cache COMMAND test-server-prompt-cache)
     set_property(TEST test-server-prompt-cache PROPERTY LABELS main)
     set_property(TEST test-server-prompt-cache APPEND PROPERTY LABELS vbr-cache)
+
     add_test(NAME test-server-prompt-cache-clone-fault
         COMMAND test-server-prompt-cache --clone-fault)
     set_tests_properties(test-server-prompt-cache-clone-fault PROPERTIES
