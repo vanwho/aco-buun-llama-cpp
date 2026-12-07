@@ -93,8 +93,8 @@ def launch_args(profile: str, model_dir: Path, binary: str, port: int,
     mtp = ["-md", str(model_dir / MTP_FILE), "-ctkd", "turbo4", "-ctvd", "turbo4",
            "--spec-type", "draft-mtp", "--spec-draft-kv-device", "gpu", "--spec-draft-n-max", "2"]
     if profile.startswith("native-64k"):
-        result = common[:common.index("-c")] + ["-c", "65536", "-ctk", "turbo4", "-ctv", "turbo4"]
-        return result + (mtp if profile.endswith("-mtp") else [])
+        common[common.index("-c") + 1] = "65536"
+        return common + ["-ctk", "turbo4", "-ctv", "turbo4", *(mtp if profile.endswith("-mtp") else [])]
     if profile.startswith("resident-1m"):
         result = common + ["-ctk", "turbo4", "-ctv", "turbo4"]
         return result + (mtp if profile.endswith("-mtp") else [])
@@ -533,7 +533,7 @@ def benchmark(args: argparse.Namespace) -> int:
     try:
         request_payload = {
             "prompt": ids, "n_predict": args.max_tokens, "temperature": 0,
-            "seed": args.seed, "cache_prompt": False,
+            "seed": args.seed, "cache_prompt": False, "return_tokens": True,
         }
         if args.stream_latency:
             response, stream_latency, elapsed = stream_completion(base + "/completion", request_payload, key)
