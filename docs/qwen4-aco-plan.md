@@ -1,5 +1,8 @@
 # Qwen4 ACO on one RTX 4080
 
+The implementation and measured profiles are in the [Qwen4 benchmark guide](qwen4-aco-benchmark.md).
+The design record below keeps the original investigation and release criteria.
+
 Ship one reproducible `llama-server` example for Qwen4-35B-A3B with 1,048,576 logical positions, 65,536 persistent GPU-hot target KV rows per attention layer, Turbo4 K and V, and a GPU MTP sidecar. The first release serves one causal text sequence. Every query must see the historical rows selected by Qwen4's native sparse attention, including rows in host RAM. The release evidence is a real prefill from an empty slot, generation with cold reads, and measured latency, memory and quality on the 4080.
 
 ## First gate — repair the native control

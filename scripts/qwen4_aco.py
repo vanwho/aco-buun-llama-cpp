@@ -121,8 +121,11 @@ def launch(args: argparse.Namespace) -> int:
         argv.extend(["-lv", str(args.verbosity)])
     elif "LLAMA_QSA_TRACE_COLD" in env:
         argv.extend(["-lv", "4"])
-    compact = env.setdefault("LLAMA_QWEN4_COMPACT_INDEX", "1")
-    print(f"LLAMA_QWEN4_COMPACT_INDEX={shlex.quote(compact)} {shlex.join(argv)}", flush=True)
+    env.setdefault("LLAMA_QWEN4_COMPACT_INDEX", "1")
+    settings = [f"{name}={shlex.quote(env[name])}" for name in (
+        "LLAMA_QWEN4_COMPACT_INDEX", "LLAMA_QWEN4_QSA_HOST_RAW", "LLAMA_QSA_TRACE_COLD",
+    ) if name in env]
+    print(" ".join([*settings, shlex.join(argv)]), flush=True)
     if args.execute:
         os.execvpe(argv[0], argv, env)
     return 0
@@ -273,6 +276,7 @@ def stream_completion(url: str, payload: dict, api_key: str | None) -> tuple[dic
     progress_events = []
     event_times = []
     server_timings = []
+    final_fields = {}
     last_event_at = None
     first_token_at = None
     data_lines = []
@@ -311,6 +315,10 @@ def stream_completion(url: str, payload: dict, api_key: str | None) -> tuple[dic
                 token_ids[:] = ids
             if item.get("timings"):
                 server_timings.append(item["timings"])
+            for name in ("id_slot", "stop", "stop_type", "tokens_evaluated", "tokens_cached",
+                         "tokens_predicted", "truncated", "mtp_request_counters"):
+                if name in item:
+                    final_fields[name] = item[name]
             return False
         if isinstance(piece, str) and piece:
             content_parts.append(piece)
@@ -359,7 +367,7 @@ def stream_completion(url: str, payload: dict, api_key: str | None) -> tuple[dic
         "latency_resolution": "SSE event arrival; multiple token IDs in one event share a timestamp",
     }
     result = {"content": "".join(content_parts), "tokens": token_ids,
-              "tokens_predicted": len(token_times), "streamed": True}
+              "tokens_predicted": len(token_times), "streamed": True, **final_fields}
     if server_timings:
         result["timings"] = server_timings[-1]
     return result, stats, ended - started
@@ -530,6 +538,8 @@ def benchmark(args: argparse.Namespace) -> int:
         raise SystemExit("max-tokens exceeds the declared output reserve")
     if args.append_boundary and args.max_tokens != 0:
         raise SystemExit("--append-boundary requires --max-tokens 0 so append starts from a clean prompt frontier")
+    if args.append_boundary and (expected + args.output_reserve != args.context or args.output_reserve < 2):
+        raise SystemExit("append boundary requires at least two reserved positions filling the rest of the context")
     if args.sample_resources and args.server_pid is None:
         raise SystemExit("--sample-resources requires --server-pid for host memory sampling")
     if args.sample_resources and args.sampler_interval <= 0:
@@ -550,8 +560,10 @@ def benchmark(args: argparse.Namespace) -> int:
     # Do not silently reuse a live slot; prompt-cache reuse invalidates the
     # empty-slot prefill timing and occupancy claim.
     for slot in slots:
-        if slot.get("is_processing") or int(slot.get("n_past", 0) or 0) != 0:
+        if slot.get("is_processing") or int(slot.get("n_past", 0) or 0) or int(slot.get("n_prompt_tokens", 0) or 0):
             raise SystemExit(f"slot is not empty: {slot}")
+        if slot.get("n_ctx") != args.context:
+            raise SystemExit(f"slot context is {slot.get('n_ctx')}; required {args.context}")
     gpu_before = gpu_snapshot()
     process_before = process_snapshot(args.server_pid)
     log_path = Path(args.startup_log) if args.startup_log else None
@@ -577,6 +589,14 @@ def benchmark(args: argparse.Namespace) -> int:
     after_slots = http_json(base + "/slots", api_key=key)
     response_text = response.get("content") or ""
     answer_matches = (expected_answer.lower() in response_text.lower()) if expected_answer else None
+    timings = response.get("timings") or {}
+    full_prefill_proven = (
+        response.get("stop") is True
+        and response.get("truncated") is False
+        and response.get("tokens_evaluated") == expected
+        and timings.get("cache_n") == 0
+        and timings.get("prompt_n") == expected
+    )
     metrics = None
     try:
         req = Request(base + "/metrics", headers={"Authorization": f"Bearer {key}"} if key else {})
@@ -601,6 +621,7 @@ def benchmark(args: argparse.Namespace) -> int:
         "empty_slot_before_request": True, "context_tokens": args.context,
         "output_reserve_tokens": args.output_reserve,
         "max_tokens": args.max_tokens, "seed": args.seed,
+        "full_prefill_proven": full_prefill_proven,
         "expected_answer": expected_answer, "answer_matches": answer_matches,
         "wall_seconds": elapsed, "response": response,
         "stream_latency": stream_latency,
@@ -611,40 +632,49 @@ def benchmark(args: argparse.Namespace) -> int:
         "server_process_before": process_before, "server_process_after": process_after,
         "startup_log": startup_log,
     }
-    if args.append_boundary:
-        room = args.context - len(ids)
-        if room != args.output_reserve:
-            raise SystemExit("append boundary requires prompt_tokens + output_reserve == context")
-        token = ids[-1]
-        append_ids = [token] * room
-        append_result = {"append_tokens": room, "target_tokens": len(ids) + room}
+    if args.append_boundary and full_prefill_proven:
+        # A splittable completion prompt needs one position for prediction.
+        boundary_tokens = args.context - 1
+        room = boundary_tokens - len(ids)
+        append_ids = [ids[-1]] * room
+        append_result = {"append_tokens": room, "target_tokens": boundary_tokens}
         try:
             append_result["at_boundary_response"] = http_json(base + "/completion", {
                 "prompt": ids + append_ids, "n_predict": 0, "temperature": 0,
                 "seed": args.seed, "cache_prompt": True,
             }, api_key=key)
-            append_result["tokens_cached"] = append_result["at_boundary_response"].get("tokens_cached")
-            append_result["tokens_evaluated"] = append_result["at_boundary_response"].get("tokens_evaluated")
+            boundary_response = append_result["at_boundary_response"]
+            boundary_timings = boundary_response.get("timings") or {}
+            append_result["tokens_reused"] = boundary_timings.get("cache_n")
+            append_result["tokens_prefilled"] = boundary_timings.get("prompt_n")
+            append_result["tokens_cached"] = boundary_response.get("tokens_cached")
+            append_result["tokens_evaluated"] = boundary_response.get("tokens_evaluated")
             append_result["boundary_accepted"] = (
-                not bool(append_result["at_boundary_response"].get("truncated"))
-                and append_result["tokens_cached"] == len(ids)
-                and append_result["tokens_evaluated"] == args.context
+                append_result["tokens_reused"] == len(ids)
+                and append_result["tokens_prefilled"] == room
+                and append_result["tokens_cached"] == boundary_tokens
+                and append_result["tokens_evaluated"] == boundary_tokens
             )
         except HTTPError as exc:
             append_result["boundary_accepted"] = False
             append_result["boundary_http_status"] = exc.code
             append_result["boundary_error"] = exc.read().decode(errors="replace")[:4000]
-        overflow_result = {"overflow_tokens": 1, "target_tokens": len(ids) + room + 1}
+        overflow_result = {"overflow_tokens": 1, "target_tokens": args.context}
         try:
             overflow_result["response"] = http_json(base + "/completion", {
-                "prompt": ids + append_ids + [token], "n_predict": 0,
+                "prompt": ids + append_ids + [ids[-1]], "n_predict": 0,
                 "temperature": 0, "seed": args.seed, "cache_prompt": True,
             }, api_key=key)
             overflow_result["refused_or_truncated"] = bool(overflow_result["response"].get("truncated"))
         except HTTPError as exc:
-            overflow_result["refused_or_truncated"] = True
             overflow_result["http_status"] = exc.code
-            overflow_result["error"] = exc.read().decode(errors="replace")[:4000]
+            message = exc.read().decode(errors="replace")
+            overflow_result["error"] = message[:4000]
+            try:
+                error = json.loads(message).get("error", {})
+            except json.JSONDecodeError:
+                error = {}
+            overflow_result["refused_or_truncated"] = error.get("type") == "exceed_context_size_error"
         append_result["overflow_check"] = overflow_result
         output["append_boundary"] = append_result
     if args.require_cold and not output["offload_evidence"]["cold_offload_proven"]:
@@ -654,9 +684,12 @@ def benchmark(args: argparse.Namespace) -> int:
     out.write_text(json.dumps(output, indent=2) + "\n")
     print(json.dumps({"output": str(out), "wall_seconds": elapsed,
                       "usage": response.get("timings", response.get("usage")),
+                      "full_prefill_proven": full_prefill_proven,
                       "answer_matches": answer_matches,
                       "offload_evidence": output["offload_evidence"],
                       "append_boundary": output.get("append_boundary")}, indent=2))
+    if not full_prefill_proven:
+        return 5
     if args.require_cold and not output["offload_evidence"]["cold_offload_proven"]:
         return 2
     if args.require_answer and answer_matches is not True:
@@ -740,8 +773,8 @@ def parser() -> argparse.ArgumentParser:
     bp.add_argument("--prompt-metadata", help="metadata JSON emitted by generate-prompt; enables expected-answer recording")
     bp.add_argument("--require-answer", action="store_true", help="fail unless completion contains metadata's expected answer")
     bp.add_argument("--require-cold", action="store_true", help="fail unless slot metrics or QSA tracing show selected cold data")
-    bp.add_argument("--append-boundary", action="store_true", help="append exactly to context capacity then submit one overflow token")
-    bp.add_argument("--require-boundary", action="store_true", help="fail unless exact boundary is accepted and overflow is refused/truncated")
+    bp.add_argument("--append-boundary", action="store_true", help="append to the completion prompt limit, then submit one overflow token")
+    bp.add_argument("--require-boundary", action="store_true", help="fail unless the boundary is accepted and overflow is refused/truncated")
     bp.add_argument("--log-tail-chars", type=int, default=200_000)
     bp.add_argument("--output", default="artifacts/qwen4-aco-run.json")
     bp.set_defaults(func=benchmark)

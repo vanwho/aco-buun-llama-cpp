@@ -4,6 +4,15 @@ This harness records reproducible Qwen4-35B-A3B runs. It does not download the
 roughly 34 GB of weights, start a server, or submit a million-token request
 unless those actions are explicitly requested.
 
+## CUDA build for RTX 4080
+
+```sh
+cmake -S . -B build-aco -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DLLAMA_BUILD_TESTS=ON
+cmake --build build-aco --target llama-server test-llama-archs \
+  test-cuda-fattn-paged-turbo4 test-ggml-get-rows-encoded
+```
+
 ## Artifacts
 
 The target shards and Q4_0 MTP sidecar are pinned to
@@ -47,9 +56,11 @@ python3 scripts/qwen4_aco.py launch --profile aco-1m --model-dir /models/qwen4
 ```
 
 Commands are printed for review. Add `--execute` to start one. Run only one
-profile at a time on the shared 4080. `native-64k` is the 64K native baseline;
-`resident-1m` is the long-context all-resident control; their `-mtp` variants
-match draft settings. The launcher defaults `LLAMA_QWEN4_COMPACT_INDEX=1`
+real-model profile at a time on the 4080. `native-64k` is the 64K native baseline.
+`resident-1m` is a long-context control for a GPU with enough memory for the
+resident KV and index. At the measured RTX 4080 weight placement, those
+allocations plus the target CUDA weights alone exceed 16 GiB. The `-mtp`
+variants match draft settings. The launcher defaults `LLAMA_QWEN4_COMPACT_INDEX=1`
 for the resident controls and sidecar, and honors an explicit environment value. `aco-smoke` uses 1,024 hot rows and 8,192
 logical positions. `aco-1m` and `aco-1m-no-mtp` use 65,536 hot rows and
 1,048,576 logical positions. Sweep `--moe-cache` and `--ubatch` after the smoke.
@@ -87,7 +98,9 @@ LLAMA_QWEN4_QSA_HOST_RAW=1 python3 scripts/qwen4_aco.py launch \
 
 This hardware control placed 14 target expert layers on CUDA. It generated
 eight tokens with GPU MTP at 1M configured positions. The cold-row parity
-regression also passed with host raw-key placement enabled.
+regression also passed with host raw-key placement enabled. The draft model
+and its KV use CUDA. On the recorded build, its hidden-state handoff during
+long prefill fell back to a host copy.
 
 ## Prompt and empty-slot gate
 
@@ -117,10 +130,12 @@ Store the corpus identity and resulting token file hash. The 1M gate uses
 1,036,288 prompt IDs, leaving 12,288 positions in the 1,048,576 context for
 output/lookahead.
 
-The benchmark refuses a prompt length mismatch and checks `/slots` before
-starting; any busy or nonempty slot aborts. It submits raw token IDs to
+The benchmark checks the configured slot size and prompt length before
+starting. A busy or nonempty slot aborts. It submits raw token IDs to
 `/completion` with prompt caching disabled, greedy sampling, a fixed seed, and
 records wall time, completion timings, post-run slots, and `/metrics` output.
+It requires the final server timings to report the full expected prefill with
+zero cache reuse, and records the result as `full_prefill_proven`.
 It also saves the full response, token-ID file hash, before/after `nvidia-smi`
 snapshots, and (when `--server-pid` is supplied) Linux process RSS, peak RSS,
 locked memory and swap snapshots. `--startup-log` embeds the server log tail.
@@ -192,11 +207,13 @@ Pass the generator's `.meta.json` via `--prompt-metadata` to record whether the
 completion contains its expected fact answer. Use `--require-answer` on a
 retention run with enough output tokens for the full expected answer.
 
-To check exact append admission and overflow, use a small fixture first or a
-fresh context-sized run. This mode requires `--max-tokens 0`, appends the same
-valid token ID to the declared context boundary, then submits one additional
-token. `--require-boundary` makes failure to accept the boundary request or
-refuse/truncate the overflow return nonzero.
+To check append admission and overflow, use a small fixture first or a fresh
+context-sized run. This mode requires `--max-tokens 0` and appends the same
+valid token ID through the server's maximum splittable completion prompt
+length, which is one position below the configured context. It then submits
+one additional input token. `--require-boundary` requires the final admitted
+prompt to reuse the prefix and process every appended token, followed by a
+context-size response to the overflow.
 
 ```sh
 python3 scripts/qwen4_aco.py benchmark --url http://127.0.0.1:8080 \
