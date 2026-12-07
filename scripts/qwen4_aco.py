@@ -281,15 +281,19 @@ def stream_completion(url: str, payload: dict, api_key: str | None) -> tuple[dic
             return False
         if not isinstance(item, dict):
             return False
+        if item.get("error"):
+            raise RuntimeError(f"completion stream failed: {item['error']}")
+        piece = item.get("content")
+        progress = item.get("prompt_progress")
+        if progress is not None:
+            progress_events.append(progress)
+            if not piece and not item.get("stop"):
+                return False
         now = time.monotonic()
         event_times.append(now - started)
         if last_event_at is not None:
             event_intervals.append(now - last_event_at)
         last_event_at = now
-        progress = item.get("prompt_progress")
-        if progress is not None:
-            progress_events.append(progress)
-        piece = item.get("content")
         ids = item.get("tokens")
         if item.get("stop") is True:
             # The final non-OAI completion event contains the full result,
@@ -348,8 +352,11 @@ def stream_completion(url: str, payload: dict, api_key: str | None) -> tuple[dic
         "token_event_elapsed_seconds": token_times,
         "latency_resolution": "SSE event arrival; multiple token IDs in one event share a timestamp",
     }
-    return {"content": "".join(content_parts), "tokens": token_ids,
-            "tokens_predicted": len(token_times), "streamed": True}, stats, ended - started
+    result = {"content": "".join(content_parts), "tokens": token_ids,
+              "tokens_predicted": len(token_times), "streamed": True}
+    if server_timings:
+        result["timings"] = server_timings[-1]
+    return result, stats, ended - started
 
 
 def percentile(values: list[float], quantile: float) -> float | None:
