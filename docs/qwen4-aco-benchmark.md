@@ -27,24 +27,30 @@ python3 scripts/qwen4_aco.py artifacts --model-dir /models/qwen4 --download
 
 All profiles use the same target weights, one sequence, CUDA target attention,
 CPU MoE and disabled context shifting. The `-mtp` controls add the same MTP
-sidecar and depth-two GPU draft KV used by ACO. The ACO profile also adds the
-QSA selective pager. The latter requires the runtime integration;
-on builds that do not yet accept `--kv-router qsa`, command printing works but
-server startup is expected to reject the profile.
+sidecar and depth-two GPU draft KV used by ACO. `--kv-router qsa` selects the
+Qwen4 layer-local router. The target uses a write-through Turbo4 host archive
+and a rolling GPU hot ring. At 1M the archive stores 5,280 MiB of target KV and
+the 65,536-row ring uses 330 MiB across ten QSA layers. The global GPU index
+uses 2,560 MiB of raw keys and 640 MiB of compact pooled keys, before padding.
+The draft cache has its own allocation.
 
 ```sh
 python3 scripts/qwen4_aco.py launch --profile native-64k --model-dir /models/qwen4
 python3 scripts/qwen4_aco.py launch --profile native-64k-mtp --model-dir /models/qwen4
 python3 scripts/qwen4_aco.py launch --profile resident-1m --model-dir /models/qwen4
 python3 scripts/qwen4_aco.py launch --profile resident-1m-mtp --model-dir /models/qwen4
+python3 scripts/qwen4_aco.py launch --profile aco-smoke --model-dir /models/qwen4
+python3 scripts/qwen4_aco.py launch --profile aco-1m-no-mtp --model-dir /models/qwen4
 python3 scripts/qwen4_aco.py launch --profile aco-1m --model-dir /models/qwen4
 ```
 
 Commands are printed for review. Add `--execute` to start one. Run only one
 profile at a time on the shared 4080. `native-64k` is the 64K native baseline;
 `resident-1m` is the long-context all-resident control; their `-mtp` variants
-match draft settings. `aco-1m` is the planned
-65,536-hot-row, 1,048,576-context profile. Record actual CLI, build revision,
+match draft settings. The resident profiles use compact indexing when launched
+with `LLAMA_QWEN4_COMPACT_INDEX=1`. `aco-smoke` uses 1,024 hot rows and 8,192
+logical positions. `aco-1m` and `aco-1m-no-mtp` use 65,536 hot rows and
+1,048,576 logical positions. Sweep `--moe-cache` and `--ubatch` after the smoke. Record actual CLI, build revision,
 loaded CUDA library versions, startup log and machine inventory beside each
 run. Compare matched weights first, then compare the profiles with and without
 MTP to report its separate latency and memory cost.
@@ -52,7 +58,7 @@ MTP to report its separate latency and memory cost.
 ## Experimental compact resident index
 
 Set `LLAMA_QWEN4_COMPACT_INDEX=1` to try compact F16 index storage with a
-single-sequence, ratio-four Qwen4 context. The startup log reports its separate
+single-sequence, ratio-four Qwen4 context. QSA paging enables it automatically. The startup log reports the separate
 pooled-key allocation. Each indexed layer retains one raw key per logical KV
 row and stores one pooled key per complete four-row group. At 65,536 positions
 this uses 16 MiB for raw keys and 4 MiB for representatives per indexed layer,
@@ -118,11 +124,11 @@ The response's timings do not expose all allocation owners by themselves.
 Keep the server startup log and scrape GPU/host process memory externally for
 the hardware run. Preserve allocator startup lines, pager admission and hot
 row counts, MTP reservation, peak VRAM, host RSS/locked memory, transfer bytes
-and wait time in the run directory. Use `--require-cold` to require slot
-markers with a positive cold page/bundle count and a positive host-to-device
-byte/promotion marker. The recorded `offload_evidence` shows the raw markers
-and reports whether both conditions were present; command generation alone
-does not pass the proof.
+and wait time in the run directory. For the diagnostic cold run, start the
+server with `LLAMA_QSA_TRACE_COLD=1` and pass `--startup-log` and
+`--require-cold` to the benchmark. The harness reads trace lines added during
+that request and records selected host row reads, useful bytes, and packed
+staging bytes. Run timing trials with tracing disabled.
 
 Run controls with the same prompt and sampling settings, then report their
 matched timing delta:

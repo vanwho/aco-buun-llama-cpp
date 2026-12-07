@@ -99,7 +99,7 @@ def launch_args(profile: str, model_dir: Path, binary: str, port: int,
     if profile in ("aco-smoke", "aco-1m", "aco-1m-no-mtp"):
         smoke = profile == "aco-smoke"
         if smoke:
-            common[common.index("-c") + 1] = "4096"
+            common[common.index("-c") + 1] = "8192"
         draft = mtp if profile == "aco-1m" else []
         return common + ["-ctk", "turbo4", "-ctv", "turbo4", *draft,
                          "--kv-pager", "selective", "--kv-router", "qsa",
@@ -507,7 +507,7 @@ def parser() -> argparse.ArgumentParser:
     bp.add_argument("--server-pid", type=int, help="server PID for Linux VmRSS/VmHWM/VmLck/VmSwap snapshots")
     bp.add_argument("--prompt-metadata", help="metadata JSON emitted by generate-prompt; enables expected-answer recording")
     bp.add_argument("--require-answer", action="store_true", help="fail unless completion contains metadata's expected answer")
-    bp.add_argument("--require-cold", action="store_true", help="fail unless slot markers prove cold page work and transferred bytes")
+    bp.add_argument("--require-cold", action="store_true", help="fail unless slot metrics or QSA tracing show selected cold data")
     bp.add_argument("--append-boundary", action="store_true", help="append exactly to context capacity then submit one overflow token")
     bp.add_argument("--require-boundary", action="store_true", help="fail unless exact boundary is accepted and overflow is refused/truncated")
     bp.add_argument("--log-tail-chars", type=int, default=200_000)
