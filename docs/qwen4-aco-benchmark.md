@@ -105,6 +105,28 @@ locked memory and swap snapshots. `--startup-log` embeds the server log tail.
 The response includes token counts and timing fields.
 API key authentication can be supplied with `--api-key` or `LLAMA_API_KEY`.
 
+For streamed decode measurements, add `--stream-latency`. The harness reads
+server sent events and records time to first generated token, token-event and
+inter-event latencies, p50/p95 token latency, progress events, and server timing
+events. TTFT is prompt-to-first-token; p50/p95 report gaps between token events
+and exclude TTFT. When one SSE event contains multiple token IDs, those IDs
+share its arrival timestamp and the artifact records that timing resolution.
+Prompt progress does not count as the first generated token. Resource
+sampling is separately opt-in with `--sample-resources --server-pid PID`; it
+samples whole-device GPU memory/utilization and that server process's RSS,
+high-water RSS, locked memory, and swap once per second by default. Set
+`--sampler-interval` to adjust the period. The resulting samples and observed
+peaks are saved in the run artifact. The sampler is off by default; it adds
+subprocess and `/proc` reads while the request runs.
+
+```sh
+python3 scripts/qwen4_aco.py benchmark \
+  --url http://127.0.0.1:8080 --tokens artifacts/qwen4-decode-token-ids.json \
+  --expected-tokens 1036288 --context 1048576 --output-reserve 12288 \
+  --max-tokens 256 --stream-latency --sample-resources --server-pid 12345 \
+  --output artifacts/qwen4-aco-stream.json
+```
+
 ```sh
 python3 scripts/qwen4_aco.py benchmark \
   --url http://127.0.0.1:8080 \

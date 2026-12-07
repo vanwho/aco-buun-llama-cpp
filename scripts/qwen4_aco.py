@@ -8,6 +8,7 @@ the corresponding explicit subcommand is requested.
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -145,10 +147,20 @@ def http_json(url: str, payload: dict | None = None, api_key: str | None = None)
 
 def gpu_snapshot():
     try:
-        return subprocess.run(
+        raw = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,driver_version,memory.total,memory.used,memory.free,utilization.gpu",
              "--format=csv,noheader,nounits"], check=True, capture_output=True, text=True,
-        ).stdout.strip().splitlines()
+        ).stdout.strip()
+        rows = []
+        for row in csv.reader(raw.splitlines(), skipinitialspace=True):
+            if len(row) == 6:
+                try:
+                    rows.append({"name": row[0], "driver_version": row[1],
+                                 "memory_total_mib": int(row[2]), "memory_used_mib": int(row[3]),
+                                 "memory_free_mib": int(row[4]), "utilization_gpu_percent": int(row[5])})
+                except ValueError:
+                    continue
+        return rows
     except (OSError, subprocess.CalledProcessError):
         return None
 
@@ -166,6 +178,172 @@ def process_snapshot(pid: int | None):
         if sep and key in keys:
             values[key] = value.strip()
     return {"pid": pid, "available": True, **values}
+
+
+def numeric_kib(value) -> int | None:
+    match = re.search(r"(\d+)\s*kB", str(value or ""), re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+class ResourceSampler:
+    """Optional low-rate sampler for device use and one server process RSS."""
+
+    def __init__(self, pid: int, interval: float):
+        self.pid = pid
+        self.interval = interval
+        self.samples = []
+        self.started = None
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    def _run(self):
+        while not self.stop_event.is_set():
+            now = time.monotonic()
+            self.samples.append({
+                "elapsed_seconds": now - self.started,
+                "gpu": gpu_snapshot(),
+                "server_process": process_snapshot(self.pid),
+            })
+            self.stop_event.wait(self.interval)
+
+    def start(self):
+        self.started = time.monotonic()
+        self.thread = threading.Thread(target=self._run, name="qwen4-resource-sampler", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join(timeout=max(2.0, self.interval * 2))
+
+    def report(self) -> dict:
+        gpu_peak = {}
+        process_peak = {}
+        for sample in self.samples:
+            for index, gpu in enumerate(sample.get("gpu") or []):
+                peak = gpu_peak.setdefault(index, {"name": gpu["name"], "memory_used_mib_peak": 0,
+                                                    "memory_free_mib_min": None, "utilization_gpu_percent_peak": 0})
+                peak["memory_used_mib_peak"] = max(peak["memory_used_mib_peak"], gpu["memory_used_mib"])
+                free = gpu["memory_free_mib"]
+                peak["memory_free_mib_min"] = free if peak["memory_free_mib_min"] is None else min(peak["memory_free_mib_min"], free)
+                peak["utilization_gpu_percent_peak"] = max(peak["utilization_gpu_percent_peak"], gpu["utilization_gpu_percent"])
+            proc = sample.get("server_process") or {}
+            if proc.get("available"):
+                for key in ("VmRSS", "VmHWM", "VmLck", "VmSwap"):
+                    value_kib = numeric_kib(proc.get(key))
+                    if value_kib is not None:
+                        process_peak[key + "_peak_kib"] = max(process_peak.get(key + "_peak_kib", 0), value_kib)
+        return {"enabled": True, "sample_interval_seconds": self.interval,
+                "sample_count": len(self.samples), "gpu_peak": gpu_peak,
+                "server_process_peak": {"pid": self.pid, **process_peak},
+                "samples": self.samples}
+
+
+def stream_completion(url: str, payload: dict, api_key: str | None) -> tuple[dict, dict, float]:
+    request_payload = dict(payload)
+    request_payload.update({"stream": True, "return_progress": True, "timings_per_token": True})
+    headers = {"Accept": "text/event-stream", "Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = Request(url, data=json.dumps(request_payload).encode(), headers=headers)
+    started = time.monotonic()
+    content_parts = []
+    token_ids = []
+    token_times = []
+    event_intervals = []
+    progress_events = []
+    event_times = []
+    server_timings = []
+    last_event_at = None
+    first_token_at = None
+    data_lines = []
+
+    def consume(data: str):
+        nonlocal last_event_at, first_token_at
+        if not data or data == "[DONE]":
+            return data == "[DONE]"
+        try:
+            item = json.loads(data)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(item, dict):
+            return False
+        now = time.monotonic()
+        event_times.append(now - started)
+        if last_event_at is not None:
+            event_intervals.append(now - last_event_at)
+        last_event_at = now
+        progress = item.get("prompt_progress")
+        if progress is not None:
+            progress_events.append(progress)
+        piece = item.get("content")
+        ids = item.get("tokens")
+        if item.get("stop") is True:
+            # The final non-OAI completion event contains the full result,
+            # unlike preceding incremental events. Prefer it for answer data
+            # without counting its tokens a second time in latency metrics.
+            if isinstance(piece, str) and piece:
+                content_parts[:] = [piece]
+            if isinstance(ids, list) and ids:
+                token_ids[:] = ids
+            if item.get("timings"):
+                server_timings.append(item["timings"])
+            return False
+        if isinstance(piece, str) and piece:
+            content_parts.append(piece)
+        if isinstance(ids, list):
+            token_ids.extend(ids)
+            token_count = len(ids) if ids else (1 if piece else 0)
+        else:
+            token_count = 1 if piece else 0
+        if token_count:
+            if first_token_at is None:
+                first_token_at = now
+            token_times.extend([now - started] * token_count)
+        if item.get("timings"):
+            server_timings.append(item["timings"])
+        return False
+
+    with urlopen(request, timeout=3600) as response:
+        for raw_line in response:
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if not line:
+                if consume("\n".join(data_lines)):
+                    break
+                data_lines.clear()
+                continue
+            if line.startswith(":"):
+                continue  # SSE ping/comment
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if data_lines:
+            consume("\n".join(data_lines))
+    ended = time.monotonic()
+    token_latency = []
+    for previous_at, token_at in zip(token_times, token_times[1:]):
+        token_latency.append(token_at - previous_at)
+    stats = {
+        "enabled": True, "time_to_first_token_seconds": first_token_at - started if first_token_at is not None else None,
+        "stream_wall_seconds": ended - started, "token_count": len(token_times),
+        "token_ids_received": len(token_ids), "event_count": len(event_times),
+        "prompt_progress_events": progress_events,
+        "inter_event_latency_seconds": event_intervals,
+        "per_token_latency_seconds": token_latency,
+        "per_token_latency_p50_seconds": percentile(token_latency, 0.50),
+        "per_token_latency_p95_seconds": percentile(token_latency, 0.95),
+        "server_timings_events": server_timings,
+        "token_event_elapsed_seconds": token_times,
+        "latency_resolution": "SSE event arrival; multiple token IDs in one event share a timestamp",
+    }
+    return {"content": "".join(content_parts), "tokens": token_ids,
+            "tokens_predicted": len(token_times), "streamed": True}, stats, ended - started
+
+
+def percentile(values: list[float], quantile: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, int((len(ordered) - 1) * quantile + 0.5)))]
 
 
 def tokenize_text(base: str, content: str, api_key: str | None, add_special: bool = False) -> list[int]:
@@ -323,6 +501,10 @@ def benchmark(args: argparse.Namespace) -> int:
         raise SystemExit("max-tokens exceeds the declared output reserve")
     if args.append_boundary and args.max_tokens != 0:
         raise SystemExit("--append-boundary requires --max-tokens 0 so append starts from a clean prompt frontier")
+    if args.sample_resources and args.server_pid is None:
+        raise SystemExit("--sample-resources requires --server-pid for host memory sampling")
+    if args.sample_resources and args.sampler_interval <= 0:
+        raise SystemExit("--sampler-interval must be positive")
     prompt_meta = json.loads(Path(args.prompt_metadata).read_text()) if args.prompt_metadata else None
     if prompt_meta and prompt_meta.get("token_ids_sha256") != sha256(Path(args.tokens)):
         raise SystemExit("prompt metadata token hash does not match --tokens file")
@@ -345,13 +527,24 @@ def benchmark(args: argparse.Namespace) -> int:
     process_before = process_snapshot(args.server_pid)
     log_path = Path(args.startup_log) if args.startup_log else None
     log_offset = log_path.stat().st_size if log_path and log_path.is_file() else 0
-    started = time.monotonic()
-    response = http_json(base + "/completion", {
-        "prompt": ids, "n_predict": args.max_tokens, "temperature": 0,
-        "seed": args.seed, "cache_prompt": False,
-        "stream": False,
-    }, api_key=key)
-    elapsed = time.monotonic() - started
+    sampler = ResourceSampler(args.server_pid, args.sampler_interval) if args.sample_resources else None
+    if sampler:
+        sampler.start()
+    try:
+        request_payload = {
+            "prompt": ids, "n_predict": args.max_tokens, "temperature": 0,
+            "seed": args.seed, "cache_prompt": False,
+        }
+        if args.stream_latency:
+            response, stream_latency, elapsed = stream_completion(base + "/completion", request_payload, key)
+        else:
+            started = time.monotonic()
+            response = http_json(base + "/completion", request_payload, api_key=key)
+            elapsed = time.monotonic() - started
+            stream_latency = None
+    finally:
+        if sampler:
+            sampler.stop()
     after_slots = http_json(base + "/slots", api_key=key)
     response_text = response.get("content") or ""
     answer_matches = (expected_answer.lower() in response_text.lower()) if expected_answer else None
@@ -381,6 +574,8 @@ def benchmark(args: argparse.Namespace) -> int:
         "max_tokens": args.max_tokens, "seed": args.seed,
         "expected_answer": expected_answer, "answer_matches": answer_matches,
         "wall_seconds": elapsed, "response": response,
+        "stream_latency": stream_latency,
+        "resource_sampling": sampler.report() if sampler else {"enabled": False},
         "slots_after": after_slots, "metrics_text": metrics,
         "offload_evidence": extract_offload_evidence(after_slots, trace),
         "nvidia_smi_before": gpu_before, "nvidia_smi_after": gpu_after,
@@ -505,6 +700,9 @@ def parser() -> argparse.ArgumentParser:
     bp.add_argument("--api-key")
     bp.add_argument("--startup-log", help="server log path; its tail is embedded in the run artifact")
     bp.add_argument("--server-pid", type=int, help="server PID for Linux VmRSS/VmHWM/VmLck/VmSwap snapshots")
+    bp.add_argument("--stream-latency", action="store_true", help="use SSE and record TTFT plus per-token/inter-event latency")
+    bp.add_argument("--sample-resources", action="store_true", help="sample nvidia-smi and server RSS during the request")
+    bp.add_argument("--sampler-interval", type=float, default=1.0, help="resource sampling period in seconds (default: 1)")
     bp.add_argument("--prompt-metadata", help="metadata JSON emitted by generate-prompt; enables expected-answer recording")
     bp.add_argument("--require-answer", action="store_true", help="fail unless completion contains metadata's expected answer")
     bp.add_argument("--require-cold", action="store_true", help="fail unless slot metrics or QSA tracing show selected cold data")
