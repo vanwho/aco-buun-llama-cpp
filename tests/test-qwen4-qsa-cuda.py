@@ -116,6 +116,9 @@ def run_pair(server, model, directory, top_k):
             arenas = qsa_log.count("(demand-zero anonymous pages)")
             if arenas != expected_arenas:
                 raise AssertionError(f"expected {expected_arenas} demand-zero QSA arenas, got {arenas}")
+        if os.environ.get("LLAMA_QWEN4_QSA_MAPPED_RAW") == "1" and not re.search(
+                r"QSA raw index backing=CUDA mapped\b", qsa_log):
+            raise AssertionError("QSA did not allocate the CUDA mapped raw index")
         selected = [int(n) for n in re.findall(r"QSA host gather: cold_selected_rows=(\d+)", qsa_log)]
         if not selected or max(selected) == 0:
             raise AssertionError(f"top_k={top_k}: no selected cold rows were observed")
@@ -145,6 +148,9 @@ def run_mapped_checkpoints(checkpoint, model):
         if result.returncode:
             print(result.stdout, file=sys.stderr, end="")
             result.check_returncode()
+        if host_raw == "1" and env.get("LLAMA_QWEN4_QSA_MAPPED_RAW") == "1" and not re.search(
+                r"QSA raw index backing=CUDA mapped\b", result.stdout):
+            raise AssertionError("mapped raw index checkpoint did not exercise mapped allocation")
         reads = re.findall(r"QSA host gather: cold_selected_rows=(\d+) cold_read_bytes=(\d+) cold_packed_bytes=(\d+)",
                            result.stdout)
         if not any(int(rows) > 0 and int(read_bytes) > 0 and int(packed) == 0 for rows, read_bytes, packed in reads):
@@ -180,8 +186,28 @@ def main():
             raise RuntimeError(f"fixture generator did not create {model}")
         for top_k in (2048, 32):
             run_pair(args.server, model, directory, top_k)
+        if os.environ.get("LLAMA_TEST_QSA_MAPPED_RAW") == "1":
+            saved = {k: os.environ.get(k) for k in (
+                "LLAMA_QWEN4_QSA_MAPPED_RAW", "LLAMA_QWEN4_QSA_HOST_RAW", "LLAMA_QWEN4_QSA_LAZY_HOST")}
+            try:
+                os.environ.update(LLAMA_QWEN4_QSA_MAPPED_RAW="1", LLAMA_QWEN4_QSA_HOST_RAW="1",
+                                  LLAMA_QWEN4_QSA_LAZY_HOST="0")
+                for top_k in (2048, 32):
+                    run_pair(args.server, model, directory, top_k)
+            finally:
+                for key, value in saved.items():
+                    if value is None: os.environ.pop(key, None)
+                    else: os.environ[key] = value
         if checkpoints:
             run_mapped_checkpoints(args.checkpoint, model)
+            if os.environ.get("LLAMA_TEST_QSA_MAPPED_RAW") == "1":
+                saved = os.environ.get("LLAMA_QWEN4_QSA_MAPPED_RAW")
+                try:
+                    os.environ["LLAMA_QWEN4_QSA_MAPPED_RAW"] = "1"
+                    run_mapped_checkpoints(args.checkpoint, model)
+                finally:
+                    if saved is None: os.environ.pop("LLAMA_QWEN4_QSA_MAPPED_RAW", None)
+                    else: os.environ["LLAMA_QWEN4_QSA_MAPPED_RAW"] = saved
     return 0
 
 

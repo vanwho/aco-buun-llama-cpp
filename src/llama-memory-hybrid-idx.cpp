@@ -124,11 +124,26 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
         // QSA index keys come from a separate learned projection and are consumed by ordinary
         // selection matmuls. They are fixed F16 state, never attention Turbo/VBR storage.
-        return new llama_kv_cache(
+        ggml_backend_buffer_type_t mapped_raw_buft = nullptr;
+        const char * mapped_raw = std::getenv("LLAMA_QWEN4_QSA_MAPPED_RAW");
+        if (mapped_raw != nullptr && std::strcmp(mapped_raw, "1") == 0) {
+            if (qsa_host_raw && model.devices.size() == 1 && !model.devices[0].is_meta) {
+                mapped_raw_buft = llama_qsa_mapped_buffer_type(model.devices[0].dev);
+            }
+            if (!mapped_raw_buft) {
+                LLAMA_LOG_WARN("%s: mapped QSA raw index unavailable (requires host raw and one CUDA device); using ordinary placement\n", __func__);
+            }
+        }
+        auto * cache = new llama_kv_cache(
             model, hparams_idx, GGML_TYPE_F16, GGML_TYPE_F16, v_trans, offload && !qsa_host_raw, unified,
             kv_size, n_seq_max, n_pad, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, {}, "idx_", nullptr,
-            qsa_host_raw && llama_qsa_lazy_host_backing());
+            qsa_host_raw && llama_qsa_lazy_host_backing(), mapped_raw_buft);
+        if (qsa_host_raw) {
+            LLAMA_LOG_INFO("%s: QSA raw index backing=%s\n", __func__,
+                    cache->get_mapped_host_device() ? "CUDA mapped" : "CPU");
+        }
+        return cache;
     }()) {
     if (compact_index) {
         init_compact_index(model, kv_size, filter_idx);
@@ -1208,6 +1223,11 @@ bool llama_memory_hybrid_idx_context::uses_compact_index() const {
 
 bool llama_memory_hybrid_idx_context::uses_qsa_host_raw() const {
     return mem != nullptr && mem->qsa_host_raw;
+}
+
+ggml_backend_dev_t llama_memory_hybrid_idx_context::get_qsa_mapped_raw_device() const {
+    return mem == nullptr || !mem->qsa_host_raw || mem->get_mem_idx() == nullptr
+            ? nullptr : mem->get_mem_idx()->get_mapped_host_device();
 }
 
 ggml_backend_dev_t llama_memory_hybrid_idx_context::get_qsa_mapped_archive_device() const {

@@ -1226,8 +1226,19 @@ llama_model_qwen4exp::graph::qsa_selection llama_model_qwen4exp::graph::build_qs
     keys = ggml_reshape_3d(ctx0, keys, storage_width, 1, n_tokens);
     ggml_backend_t raw_backend = nullptr;
     if (mctx_hyb->uses_qsa_host_raw()) {
-        raw_backend = ggml_backend_sched_get_backend(sched, ggml_backend_sched_get_n_backends(sched) - 1);
-        GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(raw_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (auto * device = mctx_hyb->get_qsa_mapped_raw_device()) {
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                auto * backend = ggml_backend_sched_get_backend(sched, i);
+                if (ggml_backend_get_device(backend) == device) {
+                    raw_backend = backend;
+                    break;
+                }
+            }
+            GGML_ASSERT(raw_backend && "mapped QSA raw index has no owning CUDA scheduler backend");
+        } else {
+            raw_backend = ggml_backend_sched_get_backend(sched, ggml_backend_sched_get_n_backends(sched) - 1);
+            GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(raw_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU);
+        }
     }
     auto on_raw_backend = [&](ggml_tensor * tensor) {
         if (raw_backend) {
@@ -1242,9 +1253,9 @@ llama_model_qwen4exp::graph::qsa_selection llama_model_qwen4exp::graph::build_qs
 
     // pool only the blocks this ubatch completes or regroups
     ggml_tensor * rows = kpool_cache.gather_key_gate(ggml_reshape_1d(ctx0, inp_kpool->new_pool_idxs, kpool*n_new));
-    // A forced host gather prevents the scheduler from mirroring the complete
-    // raw table. Reduce on the host as well, so only one row per rebuilt pool
-    // crosses to the layer device for normalization, RoPE and representative storage.
+    // Keep gather and reduction on the raw cache owner: CPU for ordinary host
+    // backing, or CUDA for explicitly mapped host backing. This avoids copying
+    // the full raw table and transfers only reduced rows in the CPU case.
     on_raw_backend(rows);
     rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
 

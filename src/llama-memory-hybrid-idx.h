@@ -225,6 +225,7 @@ public:
     bool uses_compact_index() const;
     bool uses_qsa_host_raw() const;
     ggml_backend_dev_t get_qsa_mapped_archive_device() const;
+    ggml_backend_dev_t get_qsa_mapped_raw_device() const;
     uint32_t get_n_kpool() const;
     uint32_t get_n_kpool_new(uint32_t reserve_tokens = 0) const;
     bool get_kpool_partial_share() const; // whether pools of different sequences overlap, see kpool_state
