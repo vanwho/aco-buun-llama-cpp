@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <sys/stat.h>
 #include <vector>
 
@@ -2674,10 +2675,104 @@ static __global__ void ggml_cuda_fattn_turbo4_paged_split_merge_kernel(
     GGML_UNUSED(head_dim_v);
 }
 
+static bool turbo4_row_refs_available(int device) {
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE;
+}
+
+static bool turbo4_row_refs_bank_layout(size_t row_stride, size_t head_stride, uint32_t rows, uint32_t n_head_kv) {
+    constexpr size_t row_bytes = 2 * sizeof(block_turbo4_0);
+    constexpr size_t alignment = alignof(block_turbo4_0);
+    if (row_stride < row_bytes || row_stride % alignment != 0) {
+        return false;
+    }
+    if (n_head_kv == 1) {
+        return true;
+    }
+    return head_stride >= row_bytes && head_stride % alignment == 0 &&
+        (head_stride / row_stride >= rows || row_stride / head_stride >= n_head_kv);
+}
+
+static ggml_cuda_fattn_turbo4_paged_status rotate_paged_query(
+        ggml_backend_cuda_context & ctx,
+        const ggml_cuda_fattn_turbo4_paged_params & params,
+        ggml_cuda_fattn_turbo4_paged_params & mma_params) {
+    if (params.n_query_tokens > SIZE_MAX / params.n_head_q / 256u ||
+            size_t(params.n_query_tokens) * params.n_head_q * 256u > SIZE_MAX / sizeof(float)) {
+        return ggml_cuda_fattn_turbo4_paged_status::unsupported_shape;
+    }
+    const size_t q_bytes = size_t(params.n_query_tokens) * params.n_head_q * 256u * sizeof(float);
+    if (params.q_rot_workspace == nullptr && !q_rot_buf_reserve(ctx, q_bytes)) {
+        return ggml_cuda_fattn_turbo4_paged_status::cuda_error;
+    }
+    float * q_rot = params.q_rot_workspace ? params.q_rot_workspace : ctx.fattn_scratch.q_rot_buf;
+    const size_t q_rot_head_stride = 256u * sizeof(float);
+    const size_t q_rot_query_stride = size_t(params.n_head_q) * q_rot_head_stride;
+    k_turbo_fwht_forward_strided<<<
+            dim3(params.n_query_tokens * params.n_head_q * 2u), dim3(128, 1, 1), 0, ctx.stream()>>>(
+        params.q, q_rot, params.n_query_tokens, params.n_head_q,
+        params.q_query_stride_bytes, params.q_head_stride_bytes,
+        q_rot_query_stride, q_rot_head_stride);
+    if (cudaGetLastError() != cudaSuccess) {
+        return ggml_cuda_fattn_turbo4_paged_status::cuda_error;
+    }
+    mma_params.q = q_rot;
+    mma_params.q_head_stride_bytes = q_rot_head_stride;
+    mma_params.q_query_stride_bytes = q_rot_query_stride;
+    return ggml_cuda_fattn_turbo4_paged_status::ok;
+}
+
+static ggml_cuda_fattn_turbo4_paged_status flash_attn_turbo4_row_refs(
+        ggml_backend_cuda_context & ctx, const ggml_cuda_fattn_turbo4_paged_params & params) {
+    const auto & refs = *params.row_refs;
+    if (refs.refs_device == nullptr || refs.width == 0 || refs.width > uint32_t(std::numeric_limits<int>::max() - 256) ||
+            refs.hot_rows == 0 || refs.cold_rows == 0 || refs.cold_k == nullptr || refs.cold_v == nullptr ||
+            refs.query_stride_bytes % alignof(int32_t) != 0 ||
+            refs.query_stride_bytes / sizeof(int32_t) < refs.width ||
+            params.k == nullptr || params.v == nullptr || params.q == nullptr || params.output == nullptr) {
+        return ggml_cuda_fattn_turbo4_paged_status::invalid_argument;
+    }
+    // The existing one-query MMA tile places eight grouped query heads in its columns.
+    if (!turbo4_row_refs_available(ctx.device) ||
+            params.n_batch != 1 || params.n_query_tokens == 0 || params.n_head_kv == 0 ||
+            params.n_head_kv > 65535 || params.n_head_q == 0 ||
+            params.n_query_tokens > uint32_t(std::numeric_limits<int>::max()) / params.n_head_q / 2 ||
+            params.n_head_q % params.n_head_kv != 0 || params.n_head_q / params.n_head_kv != 8 ||
+            params.type_k != GGML_TYPE_TURBO4_0 || params.type_v != GGML_TYPE_TURBO4_0 ||
+            params.head_dim_k != 256 || params.head_dim_v != 256 || !std::isfinite(params.scale) ||
+            params.q_head_stride_bytes < 256 * sizeof(float) ||
+            params.q_query_stride_bytes / params.q_head_stride_bytes < params.n_head_q ||
+            params.output_head_stride_bytes < 256 * sizeof(float) ||
+            params.output_query_stride_bytes / params.output_head_stride_bytes < params.n_head_q ||
+            !turbo4_row_refs_bank_layout(params.k_row_stride_bytes, params.k_head_stride_bytes, refs.hot_rows, params.n_head_kv) ||
+            !turbo4_row_refs_bank_layout(params.v_row_stride_bytes, params.v_head_stride_bytes, refs.hot_rows, params.n_head_kv) ||
+            !turbo4_row_refs_bank_layout(refs.cold_k_row_stride_bytes, refs.cold_k_head_stride_bytes, refs.cold_rows, params.n_head_kv) ||
+            !turbo4_row_refs_bank_layout(refs.cold_v_row_stride_bytes, refs.cold_v_head_stride_bytes, refs.cold_rows, params.n_head_kv) ||
+            params.reference_kernel || params.page_mass != nullptr || params.split_kv_scratch != nullptr ||
+            params.write_partial_state || params.merge_partial_state || params.host_upload != nullptr) {
+        return ggml_cuda_fattn_turbo4_paged_status::unsupported_shape;
+    }
+
+    ggml_cuda_set_device(ctx.device);
+    auto mma_params = params;
+    mma_params.row_capacity = refs.width;
+    const auto status = rotate_paged_query(ctx, params, mma_params);
+    if (status != ggml_cuda_fattn_turbo4_paged_status::ok) {
+        return status;
+    }
+    paged_turbo4_last_dispatch_was_mma =
+        ggml_cuda_flash_attn_ext_mma_turbo4_paged_case<1, 8>(ctx, mma_params);
+    return paged_turbo4_last_dispatch_was_mma ? ggml_cuda_fattn_turbo4_paged_status::ok
+        : ggml_cuda_fattn_turbo4_paged_status::cuda_error;
+}
+
 ggml_cuda_fattn_turbo4_paged_status ggml_cuda_flash_attn_ext_paged_turbo4(
         ggml_backend_cuda_context & ctx,
         const ggml_cuda_fattn_turbo4_paged_params & params) noexcept {
     paged_turbo4_last_dispatch_was_mma = false;
+    if (params.row_refs != nullptr) {
+        return flash_attn_turbo4_row_refs(ctx, params);
+    }
     if (params.q == nullptr || params.k == nullptr || params.v == nullptr ||
         params.pages_host == nullptr || params.pages_device == nullptr || params.query_positions_device == nullptr ||
         (!params.write_partial_state && params.output == nullptr && params.split_kv_scratch == nullptr) ||
@@ -2814,28 +2909,11 @@ ggml_cuda_fattn_turbo4_paged_status ggml_cuda_flash_attn_ext_paged_turbo4(
             params.output != nullptr && params.page_mass == nullptr &&
             params.split_kv_scratch == nullptr && !params.write_partial_state &&
             !params.merge_partial_state) {
-        if (params.n_query_tokens > SIZE_MAX / params.n_head_q / 256u ||
-                size_t(params.n_query_tokens) * params.n_head_q * 256u > SIZE_MAX / sizeof(float)) {
-            return ggml_cuda_fattn_turbo4_paged_status::unsupported_shape;
+        auto mma_params = params;
+        const auto status = rotate_paged_query(ctx, params, mma_params);
+        if (status != ggml_cuda_fattn_turbo4_paged_status::ok) {
+            return status;
         }
-        const size_t q_bytes = size_t(params.n_query_tokens) * params.n_head_q * 256u * sizeof(float);
-        if (!q_rot_buf_reserve(ctx, q_bytes)) {
-            return ggml_cuda_fattn_turbo4_paged_status::cuda_error;
-        }
-        const size_t q_rot_head_stride = 256u * sizeof(float);
-        const size_t q_rot_query_stride = size_t(params.n_head_q) * q_rot_head_stride;
-        k_turbo_fwht_forward_strided<<<
-                dim3(params.n_query_tokens * params.n_head_q * 2u), dim3(128, 1, 1), 0, ctx.stream()>>>(
-            params.q, ctx.fattn_scratch.q_rot_buf, params.n_query_tokens, params.n_head_q,
-            params.q_query_stride_bytes, params.q_head_stride_bytes,
-            q_rot_query_stride, q_rot_head_stride);
-        if (cudaGetLastError() != cudaSuccess) {
-            return ggml_cuda_fattn_turbo4_paged_status::cuda_error;
-        }
-        ggml_cuda_fattn_turbo4_paged_params mma_params = params;
-        mma_params.q = ctx.fattn_scratch.q_rot_buf;
-        mma_params.q_head_stride_bytes = q_rot_head_stride;
-        mma_params.q_query_stride_bytes = q_rot_query_stride;
         const uint32_t gqa_ratio = params.n_head_q / params.n_head_kv;
         const uint32_t ncols2 = gqa_ratio >= 8 ? 8 : gqa_ratio >= 4 ? 4 : gqa_ratio >= 2 ? 2 : 1;
         const uint32_t query_tile = std::min<uint32_t>(query_tile_tokens, 64 / ncols2);
@@ -3057,6 +3135,90 @@ ggml_cuda_fattn_turbo4_paged_status ggml_cuda_flash_attn_ext_paged_turbo4(
         return ggml_cuda_fattn_turbo4_paged_status::invalid_argument;
     }
     return ggml_cuda_flash_attn_ext_paged_turbo4(*ctx, params);
+}
+
+bool ggml_cuda_flash_attn_ext_turbo4_row_refs_supported(int device, const ggml_tensor * dst) noexcept {
+    if (!ggml_flash_attn_ext_is_turbo4_row_refs(dst) || !turbo4_row_refs_available(device) ||
+            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+            dst->src[3] || dst->src[4] || dst->src[5] || dst->src[6]) {
+        return false;
+    }
+    const auto * q = dst->src[0];
+    const auto * hot_k = dst->src[1];
+    const auto * hot_v = dst->src[2];
+    const auto * cold_k = dst->src[7];
+    const auto * cold_v = dst->src[8];
+    const auto * refs = dst->src[9];
+    const auto bank = [](const ggml_tensor * t) {
+        return t && t->type == GGML_TYPE_TURBO4_0 && t->ne[0] == 256 && t->ne[3] == 1 &&
+            t->ne[1] > 0 && t->ne[1] <= std::numeric_limits<int32_t>::max() &&
+            t->ne[2] > 0 && t->ne[2] <= 65535 &&
+            t->nb[0] == sizeof(block_turbo4_0) && turbo4_row_refs_bank_layout(t->nb[1], t->nb[2], t->ne[1], t->ne[2]);
+    };
+    return q && q->type == GGML_TYPE_F32 && q->ne[0] == 256 && q->ne[3] == 1 &&
+        q->ne[1] > 0 && q->ne[2] > 0 && q->ne[1] <= std::numeric_limits<int>::max() / 2 &&
+        q->ne[2] <= std::numeric_limits<int>::max() / q->ne[1] / 2 &&
+        ggml_is_contiguous(q) && ggml_are_same_shape(q, dst) &&
+        bank(hot_k) && bank(hot_v) && bank(cold_k) && bank(cold_v) &&
+        ggml_are_same_shape(hot_k, hot_v) && ggml_are_same_shape(cold_k, cold_v) &&
+        hot_k->ne[2] == cold_k->ne[2] && q->ne[1] == 8 * hot_k->ne[2] &&
+        refs && refs->type == GGML_TYPE_I32 && ggml_is_matrix(refs) && ggml_is_contiguous(refs) &&
+        refs->ne[0] > 0 && refs->ne[0] <= std::numeric_limits<int>::max() - 256 &&
+        refs->ne[1] == q->ne[2] && std::isfinite(ggml_get_op_params_f32(dst, 0));
+}
+
+void ggml_cuda_flash_attn_ext_turbo4_row_refs(ggml_backend_cuda_context & ctx, ggml_tensor * dst) noexcept {
+    GGML_ASSERT(ggml_cuda_flash_attn_ext_turbo4_row_refs_supported(ctx.device, dst));
+    const auto * q = dst->src[0];
+    const auto * hot_k = dst->src[1];
+    const auto * hot_v = dst->src[2];
+    const auto * cold_k = dst->src[7];
+    const auto * cold_v = dst->src[8];
+    const auto * refs = dst->src[9];
+
+    ggml_cuda_fattn_turbo4_row_refs row_refs;
+    row_refs.refs_device = static_cast<const int32_t *>(refs->data);
+    row_refs.query_stride_bytes = refs->nb[1];
+    row_refs.width = refs->ne[0];
+    row_refs.hot_rows = hot_k->ne[1];
+    row_refs.cold_rows = cold_k->ne[1];
+    row_refs.cold_k = static_cast<const char *>(cold_k->data);
+    row_refs.cold_v = static_cast<const char *>(cold_v->data);
+    row_refs.cold_k_row_stride_bytes = cold_k->nb[1];
+    row_refs.cold_v_row_stride_bytes = cold_v->nb[1];
+    row_refs.cold_k_head_stride_bytes = cold_k->nb[2];
+    row_refs.cold_v_head_stride_bytes = cold_v->nb[2];
+
+    ggml_cuda_fattn_turbo4_paged_params params;
+    params.row_refs = &row_refs;
+    // The CUDA alloc-size hook reserves one output-sized scratch region for
+    // the rotated query. Its address remains stable across CUDA graph replay.
+    params.q_rot_workspace = reinterpret_cast<float *>(static_cast<char *>(dst->data) + ggml_nbytes(dst));
+    params.q = static_cast<const float *>(q->data);
+    params.output = static_cast<float *>(dst->data);
+    params.q_head_stride_bytes = q->nb[1];
+    params.q_query_stride_bytes = q->nb[2];
+    params.output_head_stride_bytes = dst->nb[1];
+    params.output_query_stride_bytes = dst->nb[2];
+    params.type_k = hot_k->type;
+    params.type_v = hot_v->type;
+    params.head_dim_k = hot_k->ne[0];
+    params.head_dim_v = hot_v->ne[0];
+    params.k = static_cast<const char *>(hot_k->data);
+    params.v = static_cast<const char *>(hot_v->data);
+    params.k_row_stride_bytes = hot_k->nb[1];
+    params.v_row_stride_bytes = hot_v->nb[1];
+    params.k_head_stride_bytes = hot_k->nb[2];
+    params.v_head_stride_bytes = hot_v->nb[2];
+    params.n_query_tokens = q->ne[2];
+    params.n_head_q = q->ne[1];
+    params.n_head_kv = hot_k->ne[2];
+    params.n_batch = 1;
+    params.scale = ggml_get_op_params_f32(dst, 0);
+    const auto status = ggml_cuda_flash_attn_ext_paged_turbo4(ctx, params);
+    if (status != ggml_cuda_fattn_turbo4_paged_status::ok) {
+        GGML_ABORT("direct Turbo4 attention dispatch failed: %s", ggml_cuda_fattn_turbo4_paged_status_name(status));
+    }
 }
 
 static bool ggml_cuda_flash_attn_ext_paged_turbo4_shape(
@@ -3770,7 +3932,8 @@ void ggml_cuda_fattn_scratch_reserve(ggml_backend_cuda_context & ctx, const ggml
     size_t q_size = 0;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
-        if (node->op == GGML_OP_FLASH_ATTN_EXT && ggml_is_turbo_kv_type(node->src[1]->type) &&
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && !ggml_flash_attn_ext_is_turbo4_row_refs(node) &&
+                ggml_is_turbo_kv_type(node->src[1]->type) &&
                 node->src[0]->ne[0] % 128 == 0) {
             q_size = std::max(q_size, ggml_nelements(node->src[0]) * sizeof(float));
         }
@@ -4897,7 +5060,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 // shape predicate. Cache type or model architecture alone cannot establish this.
 static bool ggml_cuda_turbo4_fused_shape_supported(const ggml_tensor * dst) {
     if (dst == nullptr || dst->op != GGML_OP_FLASH_ATTN_EXT ||
-        dst->src[0] == nullptr || dst->src[1] == nullptr || dst->src[2] == nullptr) {
+        ggml_flash_attn_ext_is_turbo4_row_refs(dst) || dst->src[0] == nullptr || dst->src[1] == nullptr || dst->src[2] == nullptr) {
         return false;
     }
     const ggml_tensor * Q = dst->src[0];

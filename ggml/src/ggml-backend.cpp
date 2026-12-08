@@ -948,6 +948,13 @@ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t d
 
 bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
     GGML_ASSERT(device);
+    // Older and other backends must not interpret a tagged attention node as dense.
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && ggml_flash_attn_ext_is_turbo4_row_refs(op)) {
+        using supports_t = bool (*)(ggml_backend_dev_t, const ggml_tensor *);
+        const auto supports = device->reg ? reinterpret_cast<supports_t>(ggml_backend_reg_get_proc_address(
+            device->reg, "ggml_backend_flash_attn_turbo4_row_refs_supported_v1")) : nullptr;
+        return supports && supports(device, op);
+    }
     return device->iface.supports_op(device, op);
 }
 

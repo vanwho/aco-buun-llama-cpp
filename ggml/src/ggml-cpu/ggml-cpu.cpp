@@ -441,7 +441,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     // The paged Turbo4 variant is intentionally a CUDA-only graph operation;
     // its opaque physical slab cannot be interpreted by the CPU reference
     // implementation. Callers qualify the route before graph construction.
-    if (op->op == GGML_OP_FLASH_ATTN_EXT && ggml_flash_attn_ext_is_paged_turbo4(op)) {
+    if (ggml_flash_attn_ext_is_paged_turbo4(op) || ggml_flash_attn_ext_is_turbo4_row_refs(op)) {
         return false;
     }
 

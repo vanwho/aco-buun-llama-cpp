@@ -53,6 +53,9 @@ bool ggml_cuda_flash_attn_ext_paged_turbo4_supported(
 void ggml_cuda_flash_attn_ext_paged_turbo4(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst) noexcept;
 
+bool ggml_cuda_flash_attn_ext_turbo4_row_refs_supported(int device, const ggml_tensor * dst) noexcept;
+void ggml_cuda_flash_attn_ext_turbo4_row_refs(ggml_backend_cuda_context & ctx, ggml_tensor * dst) noexcept;
+
 enum class ggml_cuda_fattn_turbo4_paged_status : uint8_t {
     ok = 0,
     invalid_argument,
@@ -76,7 +79,25 @@ bool ggml_cuda_fattn_turbo4_page_table_valid(
         uint32_t page_tokens = 256,
         uint32_t n_physical_pages = UINT32_MAX) noexcept;
 
+struct ggml_cuda_fattn_turbo4_row_refs {
+    // Each query supplies exactly width refs: hot is [0, hot_rows), cold is
+    // -(row + 2), and -1 masks the slot. The caller applies visibility.
+    const int32_t * refs_device = nullptr;
+    size_t query_stride_bytes = 0;
+    uint32_t width = 0;
+    uint32_t hot_rows = 0;
+    uint32_t cold_rows = 0;
+    const char * cold_k = nullptr;
+    const char * cold_v = nullptr;
+    size_t cold_k_row_stride_bytes = 0;
+    size_t cold_v_row_stride_bytes = 0;
+    size_t cold_k_head_stride_bytes = 0;
+    size_t cold_v_head_stride_bytes = 0;
+};
+
 struct ggml_cuda_fattn_turbo4_paged_params {
+    const ggml_cuda_fattn_turbo4_row_refs * row_refs = nullptr;
+    float * q_rot_workspace = nullptr;
     // Q and output are [256, n_head_q, n_query_tokens, n_batch]. Q is F32
     // and output is F32; head/query strides are explicit byte strides.
     const float * q = nullptr;

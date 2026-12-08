@@ -2096,6 +2096,11 @@ static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_ty
 static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
 
+    if (ggml_flash_attn_ext_is_turbo4_row_refs(tensor)) {
+        const size_t bytes = ggml_nbytes(tensor);
+        GGML_ASSERT(bytes <= SIZE_MAX / 2);
+        return 2 * bytes;
+    }
     size_t size = tensor->op == GGML_OP_FLASH_ATTN_EXT
         ? (ggml_flash_attn_ext_is_paged_turbo4(tensor)
             ? ggml_nbytes(tensor)
@@ -5685,6 +5690,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_argsort(ctx, dst);
             break;
         case GGML_OP_FLASH_ATTN_EXT: {
+            if (ggml_flash_attn_ext_is_turbo4_row_refs(dst)) {
+                ggml_cuda_flash_attn_ext_turbo4_row_refs(ctx, dst);
+                break;
+            }
             // The paged node uses src[6]/src[7] for metadata rather than bias.
             if (ggml_flash_attn_ext_is_paged_turbo4(dst)) {
                 ggml_cuda_flash_attn_ext_paged_turbo4(ctx, dst);
@@ -6147,6 +6156,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, int device, 
         // captured: a graph holding such a node always runs eagerly. With GGML_CUDA_PREFILL_KV_MIB=0
         // / off the check returns at once.
         if (node->op == GGML_OP_FLASH_ATTN_EXT &&
+                !ggml_flash_attn_ext_is_turbo4_row_refs(node) &&
                 ggml_cuda_flash_attn_ext_bounded_prefill_applies(device, node)) {
             use_cuda_graph = false;
 #ifndef NDEBUG
@@ -12664,7 +12674,7 @@ static int ggml_cuda_try_fuse_fattn_rel_gate(ggml_backend_cuda_context * cuda_ct
         }
     }
 
-    if (ggml_flash_attn_ext_is_paged_turbo4(fa) ||
+    if (ggml_flash_attn_ext_is_paged_turbo4(fa) || ggml_flash_attn_ext_is_turbo4_row_refs(fa) ||
             !ggml_is_contiguous(fa) || !ggml_is_contiguous(mul) ||
             fa->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
         return 0;
@@ -20320,6 +20330,30 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
     return ggml_backend_cuda_host_buffer_type();
 }
 
+static bool ggml_backend_cuda_flash_attn_turbo4_row_refs_supported(
+        ggml_backend_dev_t dev, const ggml_tensor * op) {
+    const auto * dev_ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
+    if (!ggml_cuda_flash_attn_ext_turbo4_row_refs_supported(dev_ctx->device, op)) {
+        return false;
+    }
+    // A foreign or ordinary host bank must not trigger scheduler staging of a
+    // whole cache. Query and reference temporaries may still be unallocated.
+    constexpr int banks[] = { 1, 2, 7, 8 };
+    for (const int index : banks) {
+        const auto * bank = op->src[index];
+        while (bank->view_src != nullptr) {
+            bank = bank->view_src;
+        }
+        if (bank->buffer != nullptr) {
+            const auto buft = bank->buffer->buft;
+            if (buft->device != dev || (!ggml_backend_buft_is_cuda(buft) && !ggml_backend_buft_is_qsa_mapped(buft))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // TODO: move these functions here
 static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
@@ -21103,6 +21137,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 op->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
                 ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op->src[2]);
         case GGML_OP_FLASH_ATTN_EXT:
+            if (ggml_flash_attn_ext_is_turbo4_row_refs(op)) {
+                return ggml_backend_cuda_flash_attn_turbo4_row_refs_supported(dev, op);
+            }
             return ggml_flash_attn_ext_is_paged_turbo4(op)
                 ? ggml_cuda_flash_attn_ext_paged_turbo4_supported(dev_ctx->device, op)
                 : ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
@@ -21444,6 +21481,9 @@ static int ggml_backend_cuda_exl3_int8_max_m(ggml_backend_dev_t dev, int bits) {
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_flash_attn_turbo4_row_refs_supported_v1") == 0) {
+        return (void *) ggml_backend_cuda_flash_attn_turbo4_row_refs_supported;
+    }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (strcmp(name, "ggml_backend_cuda_qsa_mapped_buffer_type_v1") == 0) {
         return (void *) ggml_backend_cuda_qsa_mapped_buffer_type_v1;

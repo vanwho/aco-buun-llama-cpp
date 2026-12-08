@@ -3377,6 +3377,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             } break;
         case GGML_OP_FLASH_ATTN_EXT:
             {
+                GGML_ASSERT(!ggml_flash_attn_ext_is_turbo4_row_refs(tensor));
                 ggml_compute_forward_flash_attn_ext(params, tensor);
             } break;
         case GGML_OP_FLASH_ATTN_BACK:

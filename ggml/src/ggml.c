@@ -6503,6 +6503,46 @@ struct ggml_tensor * ggml_flash_attn_ext_paged_turbo4(
     return result;
 }
 
+// This FLASH_ATTN_EXT variant leaves the ordinary scale/precision slots intact.
+#define GGML_FLASH_ATTN_EXT_TURBO4_ROW_REFS_MARKER 0x34575246
+
+struct ggml_tensor * ggml_flash_attn_ext_turbo4_row_refs(
+        struct ggml_context * ctx,
+        struct ggml_tensor * q,
+        struct ggml_tensor * hot_k,
+        struct ggml_tensor * hot_v,
+        struct ggml_tensor * cold_k,
+        struct ggml_tensor * cold_v,
+        struct ggml_tensor * refs,
+        float scale) {
+    GGML_ASSERT(ctx && q && hot_k && hot_v && cold_k && cold_v && refs);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && q->ne[3] == 1);
+    GGML_ASSERT(refs->type == GGML_TYPE_I32 && refs->ne[1] == q->ne[2] && ggml_is_matrix(refs));
+    GGML_ASSERT(hot_k->type == GGML_TYPE_TURBO4_0 && hot_v->type == hot_k->type &&
+                cold_k->type == hot_k->type && cold_v->type == hot_k->type);
+    GGML_ASSERT(ggml_are_same_shape(hot_k, hot_v) && ggml_are_same_shape(cold_k, cold_v));
+    GGML_ASSERT(hot_k->ne[0] == q->ne[0] && cold_k->ne[0] == q->ne[0] &&
+                hot_k->ne[3] == 1 && cold_k->ne[3] == 1 && hot_k->ne[2] == cold_k->ne[2]);
+    GGML_ASSERT(isfinite(scale));
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, q->ne[0], q->ne[1], q->ne[2]);
+    result->op = GGML_OP_FLASH_ATTN_EXT;
+    ggml_set_op_params(result, &scale, sizeof(scale));
+    ggml_set_op_params_i32(result, 15, GGML_FLASH_ATTN_EXT_TURBO4_ROW_REFS_MARKER);
+    result->src[0] = q;
+    result->src[1] = hot_k;
+    result->src[2] = hot_v;
+    result->src[7] = cold_k;
+    result->src[8] = cold_v;
+    result->src[9] = refs;
+    return result;
+}
+
+bool ggml_flash_attn_ext_is_turbo4_row_refs(const struct ggml_tensor * a) {
+    return a != NULL && a->op == GGML_OP_FLASH_ATTN_EXT &&
+        ggml_get_op_params_i32(a, 15) == GGML_FLASH_ATTN_EXT_TURBO4_ROW_REFS_MARKER;
+}
+
 bool ggml_flash_attn_ext_is_paged_turbo4(const struct ggml_tensor * a) {
     return a != NULL && a->op == GGML_OP_FLASH_ATTN_EXT &&
         ggml_get_op_params_i32(a, 0) == GGML_FLASH_ATTN_EXT_PAGED_TURBO4_MARKER;

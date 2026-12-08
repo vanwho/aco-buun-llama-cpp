@@ -755,7 +755,8 @@ static std::vector<float> run_direct_contiguous_turbo4(
         size_t row_bytes,
         size_t page_stride,
         bool reference_kernel = false,
-        const std::vector<uint32_t> * qsa_pools = nullptr) {
+        const std::vector<uint32_t> * qsa_pools = nullptr,
+        const std::vector<int32_t> * selected_rows = nullptr) {
     constexpr uint32_t page_tokens = 256;
     const uint32_t n_pages = (n_rows + page_tokens - 1) / page_tokens;
     const uint32_t n_physical_pages = n_pages;
@@ -846,6 +847,37 @@ static std::vector<float> run_direct_contiguous_turbo4(
         params.qsa_pool_capacity = qsa_pools->size() / query_count;
         params.qsa_pool_query_stride_bytes = params.qsa_pool_capacity * sizeof(uint32_t);
     }
+    int32_t * selected_device = nullptr;
+    char * cold_k_host = nullptr;
+    char * cold_v_host = nullptr;
+    ggml_cuda_fattn_turbo4_row_refs refs;
+    if (selected_rows != nullptr) {
+        assert(selected_rows->size() % query_count == 0);
+        const uint32_t hot_rows = n_rows / 2;
+        const size_t cold_bytes = size_t(n_rows - hot_rows) * row_bytes;
+        cuda_check(cudaHostAlloc(&cold_k_host, cold_bytes, cudaHostAllocMapped), "mapped cold K");
+        cuda_check(cudaHostAlloc(&cold_v_host, cold_bytes, cudaHostAllocMapped), "mapped cold V");
+        std::memcpy(cold_k_host, k_host.data() + size_t(hot_rows) * row_bytes, cold_bytes);
+        std::memcpy(cold_v_host, v_host.data() + size_t(hot_rows) * row_bytes, cold_bytes);
+        char * cold_k_device = nullptr;
+        char * cold_v_device = nullptr;
+        cuda_check(cudaHostGetDevicePointer(&cold_k_device, cold_k_host, 0), "mapped cold K address");
+        cuda_check(cudaHostGetDevicePointer(&cold_v_device, cold_v_host, 0), "mapped cold V address");
+        const size_t metadata_bytes = selected_rows->size() * sizeof(int32_t);
+        cuda_check(cudaMalloc(&selected_device, metadata_bytes), "selected row refs allocate");
+        cuda_check(cudaMemcpy(selected_device, selected_rows->data(), metadata_bytes, cudaMemcpyHostToDevice),
+            "selected row refs upload");
+        refs.refs_device = selected_device;
+        refs.width = selected_rows->size() / query_count;
+        refs.query_stride_bytes = refs.width * sizeof(int32_t);
+        refs.hot_rows = hot_rows;
+        refs.cold_rows = n_rows - hot_rows;
+        refs.cold_k = cold_k_device;
+        refs.cold_v = cold_v_device;
+        refs.cold_k_row_stride_bytes = row_bytes;
+        refs.cold_v_row_stride_bytes = row_bytes;
+        params.row_refs = &refs;
+    }
     params.explicit_native_metadata = true;
     assert(ggml_cuda_flash_attn_ext_paged_turbo4(backend, params) ==
         ggml_cuda_fattn_turbo4_paged_status::ok);
@@ -855,6 +887,11 @@ static std::vector<float> run_direct_contiguous_turbo4(
     cuda_check(cudaMemcpy(output.data(), output_device, output.size() * sizeof(float), cudaMemcpyDeviceToHost),
         "direct contiguous output readback");
 
+    if (selected_rows != nullptr) {
+        cudaFree(selected_device);
+        cudaFreeHost(cold_v_host);
+        cudaFreeHost(cold_k_host);
+    }
     cudaFree(qsa_pools_device);
     cudaFree(query_positions_device);
     cudaFree(native_positions_device);
@@ -1027,12 +1064,248 @@ static float time_dense_fa(
     return numerical_only ? 0.0f : samples[samples.size() / 2];
 }
 
-static void run_contiguous_turbo4_fused_parity(ggml_backend_t backend) {
+// Independent dense CPU control for diagnosing disagreement between CUDA
+// implementations. The encoded domain includes each block's stored norm.
+static std::vector<float> dense_selected_rows_oracle(
+        const std::vector<float> & q,
+        const std::vector<uint8_t> & k,
+        const std::vector<uint8_t> & v,
+        const std::vector<float> & mask,
+        int64_t n_q, int64_t rows, int64_t heads, int64_t kv_heads, size_t row_bytes) {
+    constexpr int64_t dim = 256;
+    const auto value = [](const std::vector<uint8_t> & bank, size_t offset, int64_t col) {
+        const auto * blocks = reinterpret_cast<const block_turbo4_0 *>(bank.data() + offset);
+        ggml_fp16_t norm;
+        std::memcpy(&norm, &blocks[col / QK_TURBO4].norm, sizeof(norm));
+        return turbo4_host_value(bank, offset, col) * ggml_fp16_to_fp32(norm);
+    };
+    std::vector<float> expected(q.size(), 0.0f);
+    std::vector<double> scores(rows);
+    for (int64_t query = 0; query < n_q; ++query) {
+        for (int64_t head = 0; head < heads; ++head) {
+            const size_t query_head = (query * heads + head) * dim;
+            const size_t bank_head = size_t(head / (heads / kv_heads)) * rows * row_bytes;
+            float rotated[dim];
+            std::memcpy(rotated, q.data() + query_head, sizeof(rotated));
+            ggml_turbo_wht_transform_128(rotated, 0);
+            ggml_turbo_wht_transform_128(rotated + 128, 0);
+            double maximum = -INFINITY;
+            for (int64_t row = 0; row < rows; ++row) {
+                if (mask[query * rows + row] == -INFINITY) continue;
+                double dot = 0.0;
+                for (int64_t col = 0; col < dim; ++col) {
+                    dot += double(rotated[col]) * value(k, bank_head + row * row_bytes, col);
+                }
+                scores[row] = dot / std::sqrt(double(dim));
+                maximum = std::max(maximum, scores[row]);
+            }
+            double numerator[dim] = {};
+            double denominator = 0.0;
+            for (int64_t row = 0; row < rows; ++row) {
+                if (mask[query * rows + row] == -INFINITY) continue;
+                const double weight = std::exp(scores[row] - maximum);
+                denominator += weight;
+                for (int64_t col = 0; col < dim; ++col) {
+                    numerator[col] += weight * value(v, bank_head + row * row_bytes, col);
+                }
+            }
+            if (denominator > 0) {
+                for (int64_t col = 0; col < dim; ++col) {
+                    expected[query_head + col] = numerator[col] / denominator;
+                }
+            }
+        }
+    }
+    return expected;
+}
+
+static void run_interleaved_tier_rows(ggml_backend_t backend, int64_t n_q, int64_t width) {
+    constexpr int64_t dim = 256, heads = 16, kv_heads = 2;
+    const bool full_width = width == 2051;
+    const int64_t rows = full_width ? 4096 : 257;
+    const int64_t hot_rows = rows / 2;
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_TURBO4_0, dim);
+    auto * device = ggml_backend_get_device(backend);
+    using mapped_buft_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+    const auto mapped_buft = reinterpret_cast<mapped_buft_fn>(ggml_backend_reg_get_proc_address(
+        ggml_backend_dev_backend_reg(device), "ggml_backend_cuda_qsa_mapped_buffer_type_v1"));
+    assert(mapped_buft != nullptr);
+
+    auto * ctx = ggml_init({ 256 * 1024, nullptr, true });
+    auto * cold_ctx = ggml_init({ 256 * 1024, nullptr, true });
+    assert(ctx && cold_ctx);
+    auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dim, heads, n_q);
+    auto * hk = ggml_new_tensor_3d(ctx, GGML_TYPE_TURBO4_0, dim, kv_heads, hot_rows);
+    auto * hv = ggml_dup_tensor(ctx, hk);
+    auto * ck = ggml_new_tensor_3d(cold_ctx, GGML_TYPE_TURBO4_0, dim, kv_heads, rows - hot_rows);
+    auto * cv = ggml_dup_tensor(cold_ctx, ck);
+    auto * refs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, width, n_q);
+    const auto permute = [&](ggml_tensor * t) { return ggml_permute(ctx, t, 0, 2, 1, 3); };
+    auto * out = ggml_flash_attn_ext_turbo4_row_refs(ctx, q, permute(hk), permute(hv), permute(ck), permute(cv),
+        refs, 1.0f / std::sqrt(float(dim)));
+    auto * graph = ggml_new_graph_custom(ctx, 32, false);
+    ggml_build_forward_expand(graph, out);
+    assert(ggml_backend_supports_op(backend, out));
+    auto * cold_buffer = ggml_backend_alloc_ctx_tensors_from_buft(cold_ctx, mapped_buft(device));
+    auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    assert(cold_buffer && buffer && ggml_backend_supports_op(backend, out));
+
+    std::vector<float> q_data(dim * heads * n_q);
+    for (size_t i = 0; i < q_data.size(); ++i) q_data[i] = 0.12f * std::sin(float(i * 13 + 19));
+    ggml_backend_tensor_set(q, q_data.data(), 0, q_data.size() * sizeof(float));
+    const auto populate = [&](ggml_tensor * hot, ggml_tensor * cold, int salt) {
+        std::vector<uint8_t> interleaved(row_bytes * rows * kv_heads);
+        std::vector<uint8_t> head_major(interleaved.size());
+        for (int64_t row = 0; row < rows; ++row) {
+            for (int64_t h = 0; h < kv_heads; ++h) {
+                auto * block = reinterpret_cast<block_turbo4_0 *>(interleaved.data() + (row * kv_heads + h) * row_bytes);
+                for (int b = 0; b < 2; ++b) {
+                    uint32_t bits = uint32_t(row * 2 * kv_heads + h * 2 + b + 1) * 0x9e3779b9u + salt;
+                    const ggml_fp16_t norm = ggml_fp32_to_fp16(0.5f + float(bits % 97u) / 64.0f);
+                    std::memcpy(&block[b].norm, &norm, sizeof(norm));
+                    for (uint8_t & code : block[b].qs) {
+                        bits ^= bits << 13;
+                        bits ^= bits >> 17;
+                        bits ^= bits << 5;
+                        code = uint8_t(bits);
+                    }
+                }
+                std::memcpy(head_major.data() + (h * rows + row) * row_bytes, block, row_bytes);
+            }
+        }
+        const size_t hot_bytes = row_bytes * hot_rows * kv_heads;
+        ggml_backend_tensor_set(hot, interleaved.data(), 0, hot_bytes);
+        ggml_backend_tensor_set(cold, interleaved.data() + hot_bytes, 0, interleaved.size() - hot_bytes);
+        return head_major;
+    };
+    const auto k = populate(hk, ck, 5);
+    const auto v = populate(hv, cv, 13);
+    auto & cuda_ctx = *static_cast<ggml_backend_cuda_context *>(backend->context);
+    const cudaStream_t stream = cuda_ctx.stream();
+    cudaGraph_t captured = nullptr;
+    cudaGraphExec_t replay = nullptr;
+    std::vector<float> prior;
+    for (int epoch = 0; epoch < (full_width ? 3 : 2); ++epoch) {
+        const int selection_epoch = std::min(epoch, 1);
+        std::vector<float> mask(rows * n_q, -INFINITY);
+        std::vector<int32_t> selected(width * n_q, -1);
+        for (int64_t query = 0; query < n_q; ++query) {
+            if (n_q > 1 && query + 1 == n_q) {
+                continue; // An all-masked query alongside active neighbors.
+            }
+            const auto select = [&](int64_t slot, bool cold, int64_t row) {
+                const int32_t ref = int32_t(row);
+                selected[query * width + slot] = cold ? -(ref + 2) : ref;
+                float & bias = mask[query * rows + (cold ? hot_rows : 0) + row];
+                assert(bias == -INFINITY); // The dense control assumes no repeated row.
+                bias = 0;
+            };
+            if (full_width) {
+                for (int64_t slot = 0; slot < width; ++slot) {
+                    if ((slot + query + selection_epoch) % 19 == 0) continue;
+                    const bool cold = (slot & 1) != 0;
+                    const int64_t row = ((slot / 2) * (cold ? 53 : 29) + query * 19 + selection_epoch * 131) % hot_rows;
+                    select(slot, cold, row);
+                }
+                if (epoch == 2) {
+                    // Same rows as the previous replay, opposite reduction order.
+                    std::reverse(selected.begin() + query * width, selected.begin() + (query + 1) * width);
+                }
+            } else {
+                select(0, false, (query * 11 + epoch + 7) % hot_rows);
+                select(width - 1, true, (query * 19 + epoch * 17) % (rows - hot_rows));
+            }
+        }
+        // This fixture launches the captured op directly, bypassing the
+        // backend graph compute's wait for uploads on its per-thread stream.
+        // Put updated refs on the same stream as replay.
+        cuda_check(cudaMemcpyAsync(refs->data, selected.data(), selected.size() * sizeof(int32_t),
+            cudaMemcpyHostToDevice, stream), "direct graph reference upload");
+        if (epoch == 0) {
+            assert(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+            cuda_check(cudaStreamSynchronize(stream), "direct graph warmup");
+            cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "direct graph capture");
+            ggml_cuda_flash_attn_ext_turbo4_row_refs(cuda_ctx, out);
+            cuda_check(cudaStreamEndCapture(stream, &captured), "direct graph end capture");
+            cuda_check(cudaGraphInstantiate(&replay, captured, nullptr, nullptr, 0), "direct graph instantiate");
+        }
+        cuda_check(cudaGraphLaunch(replay, stream), "direct graph replay");
+        cuda_check(cudaStreamSynchronize(stream), "direct graph replay completion");
+        std::vector<float> actual(q_data.size());
+        ggml_backend_tensor_get(out, actual.data(), 0, actual.size() * sizeof(float));
+        std::vector<float> expected;
+        time_dense_fa(backend, q_data, k, v, k, v, nullptr, 0, rows, 0, heads, kv_heads,
+            256 * row_bytes, row_bytes, false, &mask, &expected, nullptr, true, true);
+        assert(expected.size() == actual.size());
+        float max_error = 0.0f;
+        size_t worst = 0;
+        double squared_error = 0.0;
+        for (size_t i = 0; i < actual.size(); ++i) {
+            assert(std::isfinite(actual[i]) && std::isfinite(expected[i]));
+            const float error = std::fabs(actual[i] - expected[i]);
+            if (error > max_error) {
+                max_error = error;
+                worst = i;
+            }
+            squared_error += double(error) * error;
+            if (n_q > 1 && i >= size_t(n_q - 1) * heads * dim) {
+                assert(actual[i] == 0.0f);
+            }
+        }
+        std::fprintf(stderr, "direct Turbo4 graph: Q=%lld width=%lld replay=%d max.abs=%g RMS=%g\n",
+            (long long) n_q, (long long) width, epoch, max_error, std::sqrt(squared_error / double(actual.size())));
+        if (max_error >= 3.0e-3f) {
+            std::vector<int32_t> uploaded(selected.size());
+            ggml_backend_tensor_get(refs, uploaded.data(), 0, uploaded.size() * sizeof(int32_t));
+            ggml_cuda_flash_attn_ext_turbo4_row_refs(cuda_ctx, out);
+            cuda_check(cudaStreamSynchronize(stream), "eager direct diagnostics completion");
+            std::vector<float> eager(actual.size());
+            ggml_backend_tensor_get(out, eager.data(), 0, eager.size() * sizeof(float));
+            const auto oracle = dense_selected_rows_oracle(q_data, k, v, mask, n_q, rows, heads, kv_heads, row_bytes);
+            const auto max_abs = [](const std::vector<float> & a, const std::vector<float> & b) {
+                float error = 0.0f;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return INFINITY;
+                    error = std::max(error, std::fabs(a[i] - b[i]));
+                }
+                return error;
+            };
+            std::fprintf(stderr,
+                "direct Turbo4 mismatch: refs_current=%d q=%zu head=%zu dim=%zu; "
+                "replay/eager=%g replay/CPU=%g eager/CPU=%g dense/CPU=%g; "
+                "at worst replay=%g eager=%g dense=%g CPU=%g\n",
+                int(uploaded == selected), worst / (dim * heads), (worst / dim) % heads, worst % dim,
+                max_abs(actual, eager), max_abs(actual, oracle), max_abs(eager, oracle), max_abs(expected, oracle),
+                actual[worst], eager[worst], expected[worst], oracle[worst]);
+        }
+        assert(max_error < 3.0e-3f);
+        if (epoch == 1 && full_width) {
+            prior = actual;
+        } else if (epoch == 2) {
+            float order_error = 0.0f;
+            for (size_t i = 0; i < actual.size(); ++i) {
+                order_error = std::max(order_error, std::fabs(actual[i] - prior[i]));
+            }
+            std::fprintf(stderr, "direct Turbo4 graph: Q=%lld width=%lld reordered max.abs=%g\n",
+                (long long) n_q, (long long) width, order_error);
+        }
+    }
+    cuda_check(cudaGraphExecDestroy(replay), "direct graph executable destroy");
+    cuda_check(cudaGraphDestroy(captured), "direct captured graph destroy");
+    ggml_backend_buffer_free(buffer);
+    ggml_backend_buffer_free(cold_buffer);
+    ggml_free(ctx);
+    ggml_free(cold_ctx);
+}
+
+static void run_contiguous_turbo4_fused_parity(ggml_backend_t backend, bool selected_only = false) {
     constexpr uint32_t head_dim = 256;
     constexpr size_t row_bytes = 2 * sizeof(block_turbo4_0);
     const size_t page_stride = 256 * row_bytes;
     for (const uint32_t n_rows : { 256u, 257u, 1024u }) {
+        if (selected_only && n_rows != 257) continue;
         for (const uint32_t gqa_ratio : { 1u, 2u, 4u, 8u }) {
+            if (selected_only && gqa_ratio != 8) continue;
             const uint32_t n_head_kv = 1;
             const uint32_t n_head_q = n_head_kv * gqa_ratio;
             const uint32_t n_physical_pages = (n_rows + 255) / 256;
@@ -1066,9 +1339,39 @@ static void run_contiguous_turbo4_fused_parity(ggml_backend_t backend) {
                 ? std::vector<uint32_t>{ 1u, 3u, 31u, 32u, 33u, 255u, 256u, 257u }
                 : std::vector<uint32_t>{ 1u, 2u, 3u, 4u };
             for (const uint32_t query_count : query_counts) {
+                if (selected_only && query_count != 1 && query_count != 3) continue;
                 std::vector<float> q_host(size_t(query_count) * n_head_q * head_dim);
                 for (size_t i = 0; i < q_host.size(); ++i) {
                     q_host[i] = 0.12f * std::sin(float(i * 13 + n_rows));
+                }
+                if (selected_only) {
+                    constexpr size_t width = 67;
+                    const int32_t hot_rows = n_rows / 2;
+                    std::vector<int32_t> selected_rows(query_count * width, -1);
+                    std::vector<float> selected_mask(size_t(n_rows) * query_count, -INFINITY);
+                    for (uint32_t query = 0; query < query_count; ++query) {
+                        auto * refs = selected_rows.data() + query * width;
+                        const int32_t rows[] = { int32_t(query + 2), 126, 128, int32_t(255 - query) };
+                        const size_t slots[] = { 0, 3, 32, 66 };
+                        for (size_t i = 0; i < 4; ++i) {
+                            refs[slots[i]] = rows[i] < hot_rows ? rows[i] : -(rows[i] - hot_rows + 2);
+                            selected_mask[size_t(query) * n_rows + rows[i]] = 0.0f;
+                        }
+                        refs[1] = hot_rows;  // out-of-range hot row
+                        refs[33] = -(int32_t(n_rows) - hot_rows + 2);  // out-of-range cold row
+                        refs[34] = std::numeric_limits<int32_t>::min();
+                    }
+                    std::vector<float> expected;
+                    time_dense_fa(backend, q_host, k_storage, v_storage, k_storage, v_storage,
+                        no_pages.data(), 0, n_rows, n_physical_pages, n_head_q, n_head_kv,
+                        page_stride, row_bytes, false, &selected_mask, &expected, nullptr, true, true);
+                    const auto actual = run_direct_contiguous_turbo4(backend, q_host, k_storage, v_storage,
+                        native_positions, n_rows, n_head_q, query_count, row_bytes, page_stride,
+                        false, nullptr, &selected_rows);
+                    for (size_t i = 0; i < actual.size(); ++i) {
+                        assert(std::isfinite(actual[i]) && std::fabs(actual[i] - expected[i]) < 3.0e-3f);
+                    }
+                    continue;
                 }
                 std::vector<float> mask(size_t(n_rows) * query_count, -INFINITY);
                 for (uint32_t query = 0; query < query_count; ++query) {
@@ -2191,6 +2494,8 @@ static void run_packed_tail_fill_regression(ggml_backend_t backend) {
 }
 
 int main(int argc, char ** argv) {
+    const bool run_interleaved_rows = argc == 2 && std::string(argv[1]) == "--selected-tier-rows-graph";
+    const bool run_selected_only = argc == 2 && std::string(argv[1]) == "--selected-tier-rows";
     const bool run_encoded_only = argc == 2 && std::string(argv[1]) == "--encoded-gather-only";
     const bool run_timing = argc == 2 && std::string(argv[1]) == "--timing";
     const bool run_q1_q3_microbench = argc == 2 &&
@@ -2200,7 +2505,7 @@ int main(int argc, char ** argv) {
     const bool run_long_context = argc == 2 &&
         std::string(argv[1]) == "--prefill-long-context-regression";
     assert(argc == 1 || run_encoded_only || run_timing || run_q1_q3_microbench ||
-        run_q32_q256_cost || run_long_context);
+        run_q32_q256_cost || run_long_context || run_selected_only || run_interleaved_rows);
     assert(ggml_cuda_fattn_turbo4_page_table_valid(nullptr, 0, 0) == false);
     assert(ggml_cuda_fattn_turbo4_query_tile_for_count(1) == 1);
     assert(ggml_cuda_fattn_turbo4_query_tile_for_count(2) == 2);
@@ -2212,6 +2517,19 @@ int main(int argc, char ** argv) {
 
     ggml_backend_t backend = ggml_backend_cuda_init(0);
     assert(backend != nullptr);
+    if (run_interleaved_rows) {
+        for (const int64_t n_q : { 1, 3, 64 }) {
+            run_interleaved_tier_rows(backend, n_q, 67);
+            run_interleaved_tier_rows(backend, n_q, 2051);
+        }
+        ggml_backend_free(backend);
+        return 0;
+    }
+    if (run_selected_only) {
+        run_contiguous_turbo4_fused_parity(backend, true);
+        ggml_backend_free(backend);
+        return 0;
+    }
     test_encoded_sparse_gather(static_cast<ggml_backend_cuda_context *>(backend->context)->stream());
     test_encoded_sparse_gather_graph(backend);
     test_encoded_attention(backend);

@@ -52,6 +52,7 @@ struct ggml_cuda_fattn_mma_paged_turbo4_policy {
     const uint32_t * routing_selected_count;
     size_t routing_count_stride;
     uint32_t routing_top_k;
+    ggml_cuda_fattn_turbo4_row_refs row_refs;
 
     __device__ __forceinline__ float2 q_value(const int query, const int head, const int k0) const {
         const uint32_t global_head = global_head_base + uint32_t(head);
@@ -66,6 +67,17 @@ struct ggml_cuda_fattn_mma_paged_turbo4_policy {
         const ggml_cuda_fattn_turbo4_page page = pages[page_index];
         return data + size_t(page.source_physical_slot) * page_stride +
             size_t(kv_head) * head_stride + size_t(row) * row_stride;
+    }
+
+    __device__ __forceinline__ int32_t selected_ref(uint32_t query, uint32_t index) const {
+        if (query >= n_query_tokens || index >= row_refs.width) {
+            return -1;
+        }
+        const auto * refs = reinterpret_cast<const int32_t *>(
+            reinterpret_cast<const char *>(row_refs.refs_device) + size_t(query) * row_refs.query_stride_bytes);
+        const int32_t ref = refs[index];
+        return (ref >= 0 ? uint32_t(ref) < row_refs.hot_rows :
+                ref < -1 && uint32_t(-(ref + 2)) < row_refs.cold_rows) ? ref : -1;
     }
 
     __device__ __forceinline__ bool find_row(
@@ -153,6 +165,9 @@ struct ggml_cuda_fattn_mma_paged_turbo4_policy {
 
     __device__ __forceinline__ bool valid(const uint32_t query, const uint32_t compact_row,
             uint32_t & page_index, uint32_t & row) const {
+        if (row_refs.refs_device != nullptr) {
+            return selected_ref(query, compact_row) != -1;
+        }
         const uint32_t row_count = active_row_count != nullptr
             ? min(*active_row_count, n_rows) : n_rows;
         if (query >= n_query_tokens || compact_row >= row_count ||
@@ -191,10 +206,29 @@ struct ggml_cuda_fattn_mma_paged_turbo4_policy {
         }
     }
 
+    __device__ __forceinline__ const char * tile_row(
+            const char * data, size_t row_stride, size_t head_stride, size_t page_stride, bool key,
+            uint32_t index, uint32_t query_begin, uint32_t query_count) const {
+        if (row_refs.refs_device != nullptr) {
+            const int32_t ref = selected_ref(query_begin, index);
+            if (ref == -1) return nullptr;
+            if (ref >= 0) return data + size_t(kv_head) * head_stride + size_t(ref) * row_stride;
+            const size_t cold_row = size_t(-(ref + 2));
+            const auto * cold = key ? row_refs.cold_k : row_refs.cold_v;
+            const size_t cold_row_stride = key ? row_refs.cold_k_row_stride_bytes : row_refs.cold_v_row_stride_bytes;
+            const size_t cold_head_stride = key ? row_refs.cold_k_head_stride_bytes : row_refs.cold_v_head_stride_bytes;
+            return cold + size_t(kv_head) * cold_head_stride + cold_row * cold_row_stride;
+        }
+        uint32_t page_index = 0;
+        uint32_t page_row = 0;
+        return find_row(index, page_index, page_row) && route_selected_for_tile(query_begin, query_count, page_index)
+            ? row_ptr(data, page_index, page_row, row_stride, head_stride, page_stride) : nullptr;
+    }
+
     template<int D, int stride_tile, int nbatch_fa, int nthreads, bool oob_check>
     __device__ __forceinline__ void load_tile(
             half2 * tile, const char * data, const size_t row_stride,
-            const size_t head_stride, const size_t page_stride, const int k0, const int i_sup,
+            const size_t head_stride, const size_t page_stride, bool key, const int k0, const int i_sup,
             const int query_begin, const int query_count) const {
         const int tid = threadIdx.y * ggml_cuda_get_physical_warp_size() + threadIdx.x;
         for (int row = tid; row < nbatch_fa; row += nthreads) {
@@ -205,24 +239,16 @@ struct ggml_cuda_fattn_mma_paged_turbo4_policy {
                 }
                 continue;
             }
-            uint32_t page_index = 0;
-            uint32_t page_row = 0;
-            if (!find_row(uint32_t(k0 + row), page_index, page_row)) {
+            const char * source = tile_row(data, row_stride, head_stride, page_stride, key,
+                uint32_t(k0 + row), uint32_t(query_begin), uint32_t(query_count));
+            if (source != nullptr) {
+                flash_attn_ext_turbo4_decode_row<D, stride_tile>(source, tile, row);
+            } else {
 #pragma unroll
                 for (int b = 0; b < D / 2; ++b) {
                     tile[row * stride_tile + b] = make_half2(0.0f, 0.0f);
                 }
-                continue;
             }
-            if (!route_selected_for_tile(uint32_t(query_begin), uint32_t(query_count), page_index)) {
-#pragma unroll
-                for (int b = 0; b < D / 2; ++b) {
-                    tile[row * stride_tile + b] = make_half2(0.0f, 0.0f);
-                }
-                continue;
-            }
-            flash_attn_ext_turbo4_decode_row<D, stride_tile>(
-                row_ptr(data, page_index, page_row, row_stride, head_stride, page_stride), tile, row);
         }
     }
 
@@ -230,14 +256,14 @@ struct ggml_cuda_fattn_mma_paged_turbo4_policy {
     __device__ __forceinline__ void load_k(
             half2 * tile, const int k0, const int i_sup, const int query_begin, const int query_count) const {
         load_tile<D, stride_tile, nbatch_fa, nthreads, oob_check>(
-            tile, k, k_row_stride, k_head_stride, k_page_stride, k0, i_sup, query_begin, query_count);
+            tile, k, k_row_stride, k_head_stride, k_page_stride, true, k0, i_sup, query_begin, query_count);
     }
 
     template<int D, int stride_tile, int nbatch_fa, int nthreads, bool oob_check>
     __device__ __forceinline__ void load_v(
             half2 * tile, const int k0, const int i_sup, const int query_begin, const int query_count) const {
         load_tile<D, stride_tile, nbatch_fa, nthreads, oob_check>(
-            tile, v, v_row_stride, v_head_stride, v_page_stride, k0, i_sup, query_begin, query_count);
+            tile, v, v_row_stride, v_head_stride, v_page_stride, false, k0, i_sup, query_begin, query_count);
     }
 
     __device__ __forceinline__ void store_output(
@@ -362,6 +388,9 @@ static bool ggml_cuda_flash_attn_ext_mma_turbo4_paged_case(
     policy.routing_selected_count = params.routing_selected_count;
     policy.routing_count_stride = params.routing_count_stride_bytes;
     policy.routing_top_k = params.routing_top_k;
+    if (params.row_refs != nullptr) {
+        policy.row_refs = *params.row_refs;
+    }
 
     const dim3 grid(
         (params.n_query_tokens + ncols1 - 1) / ncols1,

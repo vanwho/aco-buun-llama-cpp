@@ -3006,6 +3006,24 @@ extern "C" {
             const struct ggml_flash_attn_ext_paged_turbo4_params * params,
             const void * pages_host);
 
+    // Turbo4 attention over fixed-width, per-query physical row references.
+    // q: F32 [head_dim, query_heads, queries]; each K/V bank:
+    // Turbo4 [head_dim, rows, kv_heads]; refs: I32 [width, queries].
+    // Each ref is a hot row (>= 0), a cold row encoded as -(row + 2), or
+    // -1 for no row. The caller encodes all visibility in refs. Both banks
+    // must be accessible by the CUDA backend. Output is [head_dim, query_heads, queries].
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_turbo4_row_refs(
+            struct ggml_context * ctx,
+            struct ggml_tensor * q,
+            struct ggml_tensor * hot_k,
+            struct ggml_tensor * hot_v,
+            struct ggml_tensor * cold_k,
+            struct ggml_tensor * cold_v,
+            struct ggml_tensor * refs,
+            float scale);
+
+    GGML_API bool ggml_flash_attn_ext_is_turbo4_row_refs(const struct ggml_tensor * a);
+
     GGML_API bool ggml_flash_attn_ext_is_paged_turbo4(
             const struct ggml_tensor * a);
 
