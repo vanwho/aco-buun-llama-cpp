@@ -108,6 +108,11 @@ host raw-key pages acquire physical memory on first use. Full occupancy still
 needs memory for all active rows. CUDA cold-row parity and host checkpoint
 roundtrips passed with this option enabled.
 
+The separate native CPU target control used the same target and sidecar with
+`-ngl 0 -ngld 999 --no-kv-offload --spec-draft-kv-device gpu`. Its startup log
+showed target KV on the CPU and Turbo4 draft KV on CUDA. A four-token
+completion verified and rejected all three draft proposals.
+
 ## Prompt and empty-slot gate
 
 Generate a reproducible synthetic smoke or 1M gate prompt through the loaded
