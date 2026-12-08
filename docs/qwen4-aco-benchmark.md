@@ -260,5 +260,27 @@ positions, a 6,144 MiB expert cache budget and a 64-token microbatch.
 The 69,632-token run returned `ORCHID-47` from a fact near position 2,800
 and accepted four draft proposals. The starter profile also returned the
 expected fact with a 4,096-token prompt and a 1,024-row hot ring. Its trace
-confirmed selected rows were gathered from host RAM. The full 1M prefill and
-near-1M throughput target are separate release gates.
+confirmed selected rows were gathered from host RAM.
+
+### Full-context diagnostic
+
+Build `c1b52ae12` processed all 1,036,288 input IDs from an empty slot in
+14,530.66 seconds at 71.32 tok/s. The run used 65,536 GPU-hot rows, host raw
+index keys, 26 CPU expert layers, a 2,048 MiB expert cache, and the external
+GPU MTP sidecar. Host traces confirmed selected cold rows were read. The
+server generated 24 tokens, accepted seven of 30 draft proposals, and
+reported 0.15 tok/s decode. The response reached the token cap while
+describing the authoritative record, before it returned the required code.
+
+Device-wide peak use was 15,491 MiB with 502 MiB minimum free. Server peak
+RSS was 18.63 GiB and peak swap was 2.32 GiB. This was a traced diagnostic
+with host I/O pressure at the decode frontier. It establishes full prefill,
+host-backed attention, and generation on the 4080. The expected-answer and
+near-1M throughput targets remain open.
+
+A follow-up on the same live slot reused 1,036,311 cached tokens, processed
+20 new prompt tokens, then generated 256 tokens at 1.49 tok/s. The observed
+median and p95 inter-token gaps were 0.58 s and 1.99 s. MTP accepted 121 of
+268 proposals. The subsequent append reached 1,048,575 input tokens and
+the server returned HTTP 400 with `exceed_context_size_error` for one
+additional input token.
