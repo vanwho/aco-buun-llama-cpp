@@ -814,19 +814,22 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     mutation_scope mutation(this, vbr_operation_kind::state_import,
             vbr_operation_class::state_api, seq_id, 0, std::numeric_limits<llama_pos>::max(), mem_idx.get());
 
-    // restored keys bypass the ubatch path that tracks the pool layout
-    qsa_invalidate_hot();
-    mem_idx_stale_set(-1, 0);
+    const bool partial_only = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
+    if (!partial_only) {
+        // Restored attention and index rows bypass the ubatch path that tracks them.
+        qsa_invalidate_hot();
+        mem_idx_stale_set(-1, 0);
+    }
 
     try {
-        if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+        if (!partial_only) {
             get_mem_attn()->state_read_sinfo(io, seq_id, flags, mem_idx ? &sinfos_attn : nullptr, nullptr);
         }
 
         get_mem_recr()->state_read(io, seq_id, flags);
 
         // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write
-        if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+        if (!partial_only) {
             if (mem_idx) {
                 if (compact_index) {
                     uint32_t version = 0;
@@ -842,10 +845,15 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
         }
 
     } catch (...) {
+        if (partial_only) {
+            // Failure drops all three children, even if only recurrent state was imported.
+            qsa_invalidate_hot();
+            mem_idx_stale_set(-1, 0);
+        }
         // a half-restored context is the one state the indexer cannot fix by itself: attention holds new cells, the indexer old ones
         // drop what was being restored from all of them, which is a state they do agree on.
         io.discard();
-        if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+        if (!partial_only) {
             get_mem_attn()->state_clear(seq_id);
             if (mem_idx) {
                 mem_idx->state_clear(seq_id);
