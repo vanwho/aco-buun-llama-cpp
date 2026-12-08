@@ -12,11 +12,13 @@ Use the [IQ3_XXS trunk
 with IQ4_NL embeddings](qwen4-ista-iq4-ple.md) for the measured placement.
 The model has embedded GPU MTP. A draft microbatch limit of 32 reduces its
 compute reserve while the target continues to prefill with a 64-token
-microbatch.
+microbatch. The compact pool update keeps the unchanged prefix after
+speculative rollback and rebuilds only the affected suffix.
 
 ```sh
 LLAMA_QWEN4_COMPACT_INDEX=1 LLAMA_QWEN4_QSA_HOST_RAW=1 LLAMA_QWEN4_QSA_LAZY_HOST=1 \
 LLAMA_QWEN4_QSA_MAPPED_ARCHIVE=1 LLAMA_QWEN4_QSA_MAPPED_RAW=1 LLAMA_MTP_UBATCH=32 \
+LLAMA_QWEN4_QSA_KPOOL_TAIL=1 \
 build-aco/bin/llama-server \
   -m "$MODEL_DIR/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" \
   -ngl 999 --n-cpu-moe 11 --moe-cache off --no-repack --fit off \
@@ -82,8 +84,20 @@ token returned HTTP 400 with `exceed_context_size_error`.
 
 An eight-second CPU profile during the second warm request attributed
 24.45% of sampled on-CPU time to walking the ordered index layout during
-speculative rollback. This run establishes full-length recall and slot
-reuse. The 20 tok/s near-1M engineering target remains open.
+speculative rollback.
+
+The repeat with `LLAMA_QWEN4_QSA_KPOOL_TAIL=1` used the same 1,036,288 input
+IDs and exact answer check. It returned `ORCHID-47` after 2,887.88 seconds
+of prefill at 358.84 tok/s. Three warm requests each evaluated 20 new input
+tokens and generated 256 tokens at 2.21, 7.11 and 4.36 tok/s. The last warm
+request followed a read of 3,712 MiB of CPU-backed expert and input weights
+into the filesystem cache. Disk reads during the warm requests varied.
+The ordered-tree walk was absent from the eight-second profile taken during
+the second warm request. Peak measured GPU use across this run was
+15,820 MiB and the server reported zero swap.
+
+The final append repeated the exact 1,048,575-token boundary and HTTP 400
+overflow result. The 20 tok/s near-1M engineering target remains open.
 
 The [retention fixture commands](qwen4-aco-benchmark.md#prompt-and-empty-slot-gate)
 reproduce the exact code-only prompt used in this run.
@@ -93,10 +107,13 @@ reproduce the exact code-only prompt used in this run.
 ```sh
 cmake --build build-aco --target llama-server test-llama-archs test-qwen4-qsa-mapped-checkpoint
 LLAMA_TEST_QSA_CUDA=1 LLAMA_TEST_QSA_MAPPED_RAW=1 LLAMA_TEST_QSA_MAPPED_CHECKPOINT=1 \
+  LLAMA_QWEN4_QSA_KPOOL_TAIL=1 \
   ctest --test-dir build-aco -R '^test-qwen4-qsa-cuda$' --output-on-failure
 ```
 
 The regression checks two selection budgets across hot-ring wrap and slot
 reuse. The checkpoint coverage verifies byte-identical restored state and
 resumed logits, including mapped raw keys. Full snapshots copy mapped
-storage into pageable host memory.
+storage into pageable host memory. Setting
+`LLAMA_QWEN4_QSA_KPOOL_VERIFY_TAIL=1` also compares each reused layout with
+a full rebuild. An RTX 4080 run checked 369 updates with zero mismatches.
