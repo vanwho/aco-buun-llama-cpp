@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Opt-in end-to-end CUDA regression for Qwen4 QSA host-backed KV.
 
-Build llama-server and test-llama-archs with CUDA, then run:
+Build llama-server, test-llama-archs and test-qwen4-qsa-mapped-checkpoint with CUDA.
+Run the existing regression in an exclusive GPU window:
   LLAMA_TEST_QSA_CUDA=1 ctest --test-dir BUILD -R '^test-qwen4-qsa-cuda$' --output-on-failure
-The test uses a newly generated synthetic model and must own the GPU exclusively.
+Set LLAMA_TEST_QSA_MAPPED_CHECKPOINT=1 as well to test mapped checkpoint restore
+with both raw-index placements using the same generated synthetic model.
 """
 
 import argparse
@@ -131,14 +133,42 @@ def run_pair(server, model, directory, top_k):
             log.close()
 
 
+def run_mapped_checkpoints(checkpoint, model):
+    env = os.environ.copy()
+    env["LLAMA_QWEN4_QSA_MAPPED_ARCHIVE"] = "1"
+    env["LLAMA_QSA_TRACE_COLD"] = "1"
+    for host_raw in ("0", "1"):
+        env["LLAMA_QWEN4_QSA_HOST_RAW"] = host_raw
+        print(f"Mapped QSA checkpoint with host raw index={host_raw}", flush=True)
+        result = subprocess.run([str(checkpoint), str(model)], env=env, timeout=120,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode:
+            print(result.stdout, file=sys.stderr, end="")
+            result.check_returncode()
+        reads = re.findall(r"QSA host gather: cold_selected_rows=(\d+) cold_read_bytes=(\d+) cold_packed_bytes=(\d+)",
+                           result.stdout)
+        if not any(int(rows) > 0 and int(read_bytes) > 0 and int(packed) == 0 for rows, read_bytes, packed in reads):
+            raise AssertionError(f"mapped host raw={host_raw}: no direct cold archive read")
+        if not re.search(r"finish: allocated 'CPU' buffer", result.stdout):
+            raise AssertionError(f"mapped host raw={host_raw}: no pageable CPU checkpoint backing")
+        summary = next((line for line in result.stdout.splitlines() if line.startswith("mapped QSA checkpoint passed:")), None)
+        if summary is None:
+            raise AssertionError(f"mapped host raw={host_raw}: checkpoint completion was not reported")
+        print(summary, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", required=True, type=pathlib.Path)
     parser.add_argument("--fixture-generator", required=True, type=pathlib.Path)
+    parser.add_argument("--checkpoint", type=pathlib.Path)
     args = parser.parse_args()
     if os.environ.get("LLAMA_TEST_QSA_CUDA") != "1":
         print("Set LLAMA_TEST_QSA_CUDA=1 to run this exclusive-GPU regression.")
         return 77
+    checkpoints = os.environ.get("LLAMA_TEST_QSA_MAPPED_CHECKPOINT") == "1"
+    if checkpoints and args.checkpoint is None:
+        parser.error("--checkpoint is required when LLAMA_TEST_QSA_MAPPED_CHECKPOINT=1")
     with tempfile.TemporaryDirectory(prefix="qwen4-qsa-cuda-") as temp:
         directory = pathlib.Path(temp)
         subprocess.run(
@@ -150,6 +180,8 @@ def main():
             raise RuntimeError(f"fixture generator did not create {model}")
         for top_k in (2048, 32):
             run_pair(args.server, model, directory, top_k)
+        if checkpoints:
+            run_mapped_checkpoints(args.checkpoint, model)
     return 0
 
 

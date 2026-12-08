@@ -1364,9 +1364,13 @@ endif()
 if (GGML_CUDA AND LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND TARGET test-llama-archs)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if (Python3_Interpreter_FOUND)
+        llama_build(test-qwen4-qsa-mapped-checkpoint.cpp)
+        target_include_directories(test-qwen4-qsa-mapped-checkpoint PRIVATE
+            ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
         add_test(NAME test-qwen4-qsa-cuda
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-qwen4-qsa-cuda.py
-                --server $<TARGET_FILE:llama-server> --fixture-generator $<TARGET_FILE:test-llama-archs>)
+                --server $<TARGET_FILE:llama-server> --fixture-generator $<TARGET_FILE:test-llama-archs>
+                --checkpoint $<TARGET_FILE:test-qwen4-qsa-mapped-checkpoint>)
         set_tests_properties(test-qwen4-qsa-cuda PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200 LABELS "cuda;integration")
     endif()
 endif()

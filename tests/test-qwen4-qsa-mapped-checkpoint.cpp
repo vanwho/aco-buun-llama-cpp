@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace {
@@ -75,6 +76,11 @@ int main(int argc, char ** argv) {
     GGML_ASSERT(archive->get_mapped_host_device() == device);
     const auto archive_memory = archive->memory_breakdown();
     GGML_ASSERT(archive_memory.size() == 1 && archive_memory.at(mapped_buft) > 0);
+    const char * host_raw = std::getenv("LLAMA_QWEN4_QSA_HOST_RAW");
+    const bool expect_host_raw = host_raw != nullptr && host_raw[0] == '1' && host_raw[1] == '\0';
+    const auto raw_memory = mem->get_mem_idx()->memory_breakdown();
+    GGML_ASSERT(raw_memory.size() == 1 && raw_memory.begin()->second > 0);
+    GGML_ASSERT(ggml_backend_buft_is_host(raw_memory.begin()->first) == expect_host_raw);
 
     // More live rows than the hot ring, with top_k selecting every complete pool.
     std::vector<llama_token> prompt(300);
