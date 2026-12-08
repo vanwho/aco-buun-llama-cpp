@@ -1443,7 +1443,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     }
     ggml_tensor * cur;
     if (sel.rows) {
-        cur = build_qsa_gather(inp, q, sel, inp_kpool, kq_scale, il);
+        cur = build_qsa_direct_turbo4(inp, q, k, v, sel, inp_kpool, kq_scale, il);
+        if (cur == nullptr) {
+            cur = build_qsa_gather(inp, q, sel, inp_kpool, kq_scale, il);
+        }
     } else {
         cb(sel.mask, "kq_mask_qsa", il);
         cur = build_attn_mha(q, k, v, nullptr, sel.mask, nullptr, nullptr, inp_kpool->n_sel, kq_scale, il);
@@ -1462,6 +1465,68 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     }
 
     return cur;
+}
+
+// Directly consume the selector's query-major physical rows. The mapped archive
+// and the hot ring are distinct allocations; refs identify exactly one bank.
+// Single-stream causal graphs only, with up to 64 queries. Set the environment
+// variable to 0 to use the compatibility gather path.
+ggml_tensor * llama_model_qwen4exp::graph::build_qsa_direct_turbo4(
+        llm_graph_input_attn_kv * inp, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
+        const qsa_selection & sel, llm_graph_input_kpool * inp_kpool,
+        float kq_scale, int il) {
+    const char * enabled = std::getenv("LLAMA_QWEN4_QSA_DIRECT_TURBO4");
+    if ((enabled && std::strcmp(enabled, "0") == 0) || !inp_kpool->hot_rows ||
+            !sel.rows || !sel.live || inp->get_kq_mask() ||
+            !inp_kpool->archive_trace.empty() || q->type != GGML_TYPE_F32 ||
+            q->ne[0] != 256 || q->ne[2] < 1 || q->ne[2] > 64 || q->ne[3] != 1 ||
+            sel.rows->ne[1] != q->ne[2] || inp_kpool->n_kv > (1u << 24) - 2) {
+        return nullptr;
+    }
+    auto * backend = qwen4_qsa_mapped_archive_backend(sched, *inp_kpool->mctx);
+    if (!backend) {
+        return nullptr;
+    }
+    const auto [hot_k, hot_v] = inp_kpool->mctx->get_qsa_hot_layer(il);
+    if (!hot_k || !hot_v || k->type != GGML_TYPE_TURBO4_0 || v->type != GGML_TYPE_TURBO4_0 ||
+            hot_k->type != GGML_TYPE_TURBO4_0 || hot_v->type != GGML_TYPE_TURBO4_0 ||
+            k->ne[0] != 256 || v->ne[0] != 256 || k->ne[1] != v->ne[1] ||
+            k->ne[2] != v->ne[2] || k->ne[3] != 1 || v->ne[3] != 1 ||
+            q->ne[1] != 8*k->ne[1] ||
+            hot_k->ne[0] != 256*k->ne[1] || hot_v->ne[0] != 256*v->ne[1] ||
+            !ggml_is_contiguous(k) || !ggml_is_contiguous(v) ||
+            !ggml_is_contiguous(hot_k) || !ggml_is_contiguous(hot_v)) {
+        return nullptr;
+    }
+
+    const int64_t width = sel.rows->ne[0];
+    const int64_t n_q = sel.rows->ne[1];
+    auto * slots = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, inp_kpool->hot_map,
+            ggml_reshape_1d(ctx0, sel.rows, width*n_q)), width, n_q);
+    auto * hot_live = ggml_mul(ctx0, ggml_clamp(ctx0, slots, 0.0f, 1.0f), sel.live);
+    auto * cold_live = ggml_sub(ctx0, sel.live, hot_live);
+    auto * logical = ggml_cast(ctx0, sel.rows, GGML_TYPE_F32);
+    // slots is one-based. The shared consumer expects hot=slot-1, cold=-(row+2), dead=-1.
+    auto * hot_refs = ggml_mul(ctx0, slots, hot_live);
+    auto * cold_refs = ggml_mul(ctx0, ggml_scale_bias(ctx0, logical, -1.0f, -1.0f), cold_live);
+    auto * refs = ggml_cast(ctx0, ggml_scale_bias(ctx0, ggml_add(ctx0, hot_refs, cold_refs), 1.0f, -1.0f), GGML_TYPE_I32);
+    cb(refs, "qsa_direct_row_refs", il);
+
+    // Cache rows are [head_dim, kv_head, row]; the shared operation addresses
+    // [head_dim, row, kv_head] via views, preserving encoded bytes and strides.
+    auto * hk = ggml_permute(ctx0, ggml_reshape_3d(ctx0, hot_k, 256, k->ne[1], hot_k->ne[1]), 0, 2, 1, 3);
+    auto * hv = ggml_permute(ctx0, ggml_reshape_3d(ctx0, hot_v, 256, v->ne[1], hot_v->ne[1]), 0, 2, 1, 3);
+    auto * ck = ggml_permute(ctx0, k, 0, 2, 1, 3);
+    auto * cv = ggml_permute(ctx0, v, 0, 2, 1, 3);
+    auto * query = ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q);
+    auto * result = ggml_flash_attn_ext_turbo4_row_refs(ctx0, query, hk, hv, ck, cv, refs, kq_scale);
+    if (!ggml_backend_supports_op(backend, result)) {
+        return nullptr;
+    }
+    ggml_backend_sched_set_tensor_backend(sched, result, backend);
+    LLAMA_LOG_DEBUG("QSA direct Turbo4 attention: layer=%d width=%" PRId64 " queries=%" PRId64 " all_hot=%d\n", il, width, n_q, int(inp_kpool->all_hot));
+    cb(result, "qsa_direct_turbo4", il);
+    return ggml_reshape_2d(ctx0, result, result->ne[0]*result->ne[1], result->ne[2]);
 }
 
 // Gather one selected K/V window per query. At long context this makes attention traffic follow
