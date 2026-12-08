@@ -642,6 +642,47 @@ def build_prompt(tokenize, expected: int, seed: int, fact_fraction: float = 0.86
     }
 
 
+CODE_ONLY_QUERY = (
+    "Question: What recovery code belongs to record CASE-7F3 in the verified "
+    "archive entry? Return only the code, with no explanation.\nRecovery code: "
+)
+
+
+def replace_with_code_only_query(ids: list[int], facts: dict, query_ids: list[int]) -> tuple[list[int], dict]:
+    """Replace the trailing query while retaining exact count and anchor offsets."""
+    if not query_ids:
+        raise ValueError("native tokenizer returned no code-only query IDs")
+    start = int(facts["query_token_start"])
+    old_count = int(facts["query_token_ids"])
+    if start + old_count != len(ids):
+        raise ValueError("source query metadata does not match the prompt suffix")
+    anchor_end = max(int(anchor["token_end"]) for anchor in facts["anchor_positions"])
+    delta = len(query_ids) - old_count
+    updated = dict(facts)
+    if delta >= 0:
+        new_start = start - delta
+        if new_start <= anchor_end:
+            raise ValueError("code-only query would overlap a buried fact or distractor")
+        result = ids[:new_start] + list(query_ids)
+    else:
+        needed = -delta
+        if start - needed <= anchor_end:
+            raise ValueError("not enough safe filler to expand the prompt before its query")
+        fill_start = max(anchor_end, start - 32)
+        fill = ids[fill_start:start]
+        if not fill:
+            raise ValueError("no safe filler available to preserve the exact prompt count")
+        new_start = start + needed
+        result = ids[:start] + (fill * ((needed + len(fill) - 1) // len(fill)))[:needed] + list(query_ids)
+    if len(result) != len(ids):
+        raise AssertionError(f"query replacement changed token count: {len(result)} != {len(ids)}")
+    if result[:anchor_end] != ids[:anchor_end]:
+        raise AssertionError("query replacement changed buried evidence or distractors")
+    updated.update({"query_token_start": new_start, "query_token_ids": len(query_ids),
+                    "completion_contract": "single uppercase-hyphenated code only"})
+    return result, updated
+
+
 def generate_prompt(args: argparse.Namespace) -> int:
     expected = args.expected_tokens
     if expected is None:
@@ -655,6 +696,9 @@ def generate_prompt(args: argparse.Namespace) -> int:
         raise SystemExit("--fact-fraction must be strictly between 0 and 1")
     ids, facts = build_prompt(lambda content, add=False: tokenize_text(base, content, api_key, add),
                               expected, args.seed, fact_fraction)
+    if args.code_only_query:
+        query_ids = tokenize_text(base, CODE_ONLY_QUERY, api_key, add_special=False)
+        ids, facts = replace_with_code_only_query(ids, facts, query_ids)
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"tokens": ids}, separators=(",", ":")) + "\n")
@@ -959,6 +1003,8 @@ def parser() -> argparse.ArgumentParser:
     gp.add_argument("--expected-tokens", type=int)
     gp.add_argument("--seed", type=int, default=42)
     gp.add_argument("--fact-fraction", type=float, help="relative placement of the expected fact within the prompt")
+    gp.add_argument("--code-only-query", action="store_true",
+                    help="replace the final question with an exact code-only retrieval cue, preserving all evidence offsets")
     gp.add_argument("--api-key")
     gp.add_argument("--output", default="artifacts/qwen4-prompt-token-ids.json")
     gp.add_argument("--metadata")
