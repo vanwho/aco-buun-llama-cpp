@@ -202,6 +202,32 @@ that verbosity when tracing is enabled. Pass `--startup-log` and
 that request and records selected host row reads, useful bytes, and packed
 staging bytes. Run timing trials with tracing disabled.
 
+To reproduce a warm append/decode measurement, pass `--warm-append TEXT` and
+optionally `--warm-max-tokens N` (default 256). The follow-up text is tokenized
+through the same server's native `/tokenize` endpoint before the initial
+completion. The harness reserves space for the initial output cap, appended
+text, and warm output together. It requires the initial response's exact token
+IDs and a recognized, idle slot. The live slot's `n_prompt_tokens` determines
+how many generated IDs were committed; it may differ by zero or one from the
+returned count, allowing the final sampled token to remain uncommitted. If MTP
+reports a committed count, it must agree with the live slot. The warm request
+reuses that verified prefix with `cache_prompt=true` and streams its response.
+It passes only when the server reports `cache_n` equal to the full measured
+prefix, `prompt_n` equal to the appended token count, the same slot, and exact
+warm response IDs. Warm response tokens, timings, inter-token latency, request
+counts and post-append slot state are recorded under `warm_append` separately
+from the cold request. The option requires positive initial output and cannot
+be combined with `--append-boundary`; without it, benchmark defaults and request
+behavior are unchanged.
+
+```sh
+python3 scripts/qwen4_aco.py benchmark \
+  --url http://127.0.0.1:8080 --tokens artifacts/qwen4-68k-token-ids.json \
+  --expected-tokens 69632 --context 1048576 --output-reserve 12288 \
+  --max-tokens 18 --warm-append "Additional note: continue the archive review." \
+  --warm-max-tokens 128 --output artifacts/qwen4-68k-warm.json
+```
+
 Run controls with the same prompt and sampling settings, then report their
 matched timing delta:
 
