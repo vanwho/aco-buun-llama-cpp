@@ -47,9 +47,12 @@ warm append measured 128 generated tokens after 20 new input tokens.
 | Mapped archive and raw keys, 10 CPU expert layers, draft ubatch 32 | 15,951 MiB | 599.45 tok/s | 7.79 tok/s | 16.45 tok/s |
 
 The mapped archive alone emitted the same greedy tokens as CPU staging in
-both requests and eliminated packed cold staging in the trace. Disk cache
-warmth varied during startup and early prefill. The final row combines the
-raw-index placement, an extra GPU expert layer and the smaller draft buffer.
+both requests and eliminated 44.6 GB of logged packed cold staging. After
+the hot ring filled, the last 4,096 prompt tokens ran at 113.29 tok/s with
+CPU staging, 218.56 tok/s with the mapped archive, and 345.63 tok/s with the
+full tuning. Disk cache warmth varied during startup and early prefill.
+The final row combines the raw-index placement, an extra GPU expert layer
+and the smaller draft buffer.
 
 With the same 61,440-token all-hot prompt and 11 CPU expert layers, the
 resident 64K profile processed 554.90 prompt tok/s and generated 16.45 warm

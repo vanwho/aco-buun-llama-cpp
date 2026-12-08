@@ -75,6 +75,110 @@ def completion_payload(ids: list[int], max_tokens: int, seed: int,
     return payload
 
 
+def accepted_output_prefix(prompt_ids: list[int], response: dict, slots: list) -> tuple[int, list[int], dict]:
+    """Resolve the committed response prefix against the slot's live token count."""
+    if response.get("stop") is not True or response.get("truncated") is not False:
+        raise ValueError("initial completion was not a complete, non-truncated response")
+    token_ids = response.get("tokens")
+    if not isinstance(token_ids, list) or not token_ids or any(not isinstance(t, int) for t in token_ids):
+        raise ValueError("initial completion did not return exact integer response token IDs")
+    if response.get("tokens_predicted") != len(token_ids):
+        raise ValueError("initial completion token count does not match returned token IDs")
+    slot_id = response.get("id_slot")
+    if not isinstance(slot_id, int):
+        raise ValueError("initial completion did not identify its live slot")
+    matching = [slot for slot in slots if slot.get("id") == slot_id]
+    if len(matching) != 1:
+        raise ValueError(f"completion slot {slot_id} is not uniquely present in /slots")
+    slot = matching[0]
+    if slot.get("is_processing") is not False:
+        raise ValueError(f"completion slot {slot_id} is still processing")
+    cached_total = slot.get("n_prompt_tokens")
+    if not isinstance(cached_total, int):
+        raise ValueError(f"completion slot {slot_id} has no integer n_prompt_tokens")
+    accepted_count = cached_total - len(prompt_ids)
+    # The final sampled token may not have been committed to the KV cache.
+    # No other response token may be silently dropped or inferred.
+    if accepted_count not in (len(token_ids), len(token_ids) - 1):
+        raise ValueError(
+            f"slot contains {accepted_count} response tokens but completion returned {len(token_ids)} IDs; "
+            "only the final uncommitted sampled token may be excluded"
+        )
+    counters = response.get("mtp_request_counters") or {}
+    committed = counters.get("committed")
+    if committed is not None and committed != accepted_count:
+        raise ValueError(f"MTP committed count {committed} disagrees with live slot prefix {accepted_count}")
+    return slot_id, token_ids[:accepted_count], slot
+
+
+def run_warm_append(base: str, api_key: str | None, prompt_ids: list[int], append_text: str,
+                    append_ids: list[int], max_tokens: int, seed: int,
+                    initial_response: dict, initial_slots: list, context: int,
+                    output_reserve: int) -> dict:
+    result = {
+        "enabled": True, "append_text": append_text, "append_token_ids": append_ids,
+        "max_tokens": max_tokens,
+    }
+    try:
+        slot_id, accepted_ids, slot_before = accepted_output_prefix(prompt_ids, initial_response, initial_slots)
+        if slot_before.get("n_ctx") != context:
+            raise ValueError(f"completion slot {slot_id} changed context size")
+        reused_prefix = prompt_ids + accepted_ids
+        combined_prompt = reused_prefix + append_ids
+        if len(combined_prompt) + max_tokens > context:
+            raise ValueError("warm append plus output exceeds configured context")
+        if len(accepted_ids) + len(append_ids) + max_tokens > output_reserve:
+            raise ValueError("initial output, warm append and warm output exceed the declared output reserve")
+
+        payload = completion_payload(combined_prompt, max_tokens, seed)
+        payload.update({"cache_prompt": True, "id_slot": slot_id, "ignore_eos": True})
+        response, latency, elapsed = stream_completion(base + "/completion", payload, api_key)
+        timings = response.get("timings") or {}
+        actual_cache = timings.get("cache_n")
+        actual_prompt = timings.get("prompt_n")
+        after_slots = http_json(base + "/slots", api_key=api_key)
+        warm_slot_matches = [slot for slot in after_slots if slot.get("id") == slot_id] if isinstance(after_slots, list) else []
+        warm_tokens = response.get("tokens")
+        exact_warm_tokens = (isinstance(warm_tokens, list) and len(warm_tokens) == max_tokens
+                             and all(isinstance(t, int) for t in warm_tokens)
+                             and response.get("tokens_predicted") == max_tokens)
+        checks = {
+            "same_slot": response.get("id_slot") == slot_id,
+            "not_truncated": response.get("stop") is True and response.get("truncated") is False,
+            "exact_warm_token_ids": exact_warm_tokens,
+            "cache_reused_measured_prefix": actual_cache == len(reused_prefix),
+            "prompt_evaluated_append_only": actual_prompt == len(append_ids),
+            "slot_remains_live": len(warm_slot_matches) == 1
+                and warm_slot_matches[0].get("is_processing") is False
+                and warm_slot_matches[0].get("n_ctx") == context,
+        }
+        result.update({
+            "slot_id": slot_id,
+            "slot_before": slot_before,
+            "accepted_initial_output_token_ids": accepted_ids,
+            "accepted_initial_output_tokens": len(accepted_ids),
+            "excluded_uncommitted_final_token": len(accepted_ids) < len(initial_response["tokens"]),
+            "reused_prefix_tokens_expected": len(reused_prefix),
+            "append_tokens_expected": len(append_ids),
+            "combined_prompt_tokens": len(combined_prompt),
+            "request_settings": {"n_predict": max_tokens, "temperature": 0, "seed": seed,
+                                 "cache_prompt": True, "ignore_eos": True, "stream": True},
+            "tokens": warm_tokens,
+            "timings": timings,
+            "response": response,
+            "stream_latency": latency,
+            "wall_seconds": elapsed,
+            "server_cache_n": actual_cache,
+            "server_prompt_n": actual_prompt,
+            "slots_after": after_slots,
+            "checks": checks,
+            "passed": all(checks.values()),
+        })
+    except (ValueError, RuntimeError, HTTPError, URLError) as exc:
+        result.update({"passed": False, "error": str(exc)})
+    return result
+
+
 def comparison_mismatches(control: dict, candidate: dict) -> tuple[list[str], dict]:
     fields = ["prompt_token_ids_sha256", "prompt_tokens_requested", "context_tokens",
               "output_reserve_tokens", "max_tokens", "seed", "grammar_sha256"]
@@ -595,6 +699,23 @@ def benchmark(args: argparse.Namespace) -> int:
         raise SystemExit("--require-answer needs a positive --max-tokens value")
     base = args.url.rstrip("/")
     key = args.api_key or os.environ.get("LLAMA_API_KEY")
+    warm_append_ids = None
+    if args.warm_append is not None:
+        if args.max_tokens <= 0:
+            raise SystemExit("--warm-append requires a positive initial --max-tokens value")
+        if args.append_boundary:
+            raise SystemExit("--warm-append cannot be combined with --append-boundary")
+        if args.warm_max_tokens <= 0:
+            raise SystemExit("--warm-max-tokens must be positive")
+        warm_append_ids = tokenize_text(base, args.warm_append, key, add_special=False)
+        if not warm_append_ids:
+            raise SystemExit("--warm-append tokenized to an empty sequence")
+        combined_reserve = args.max_tokens + len(warm_append_ids) + args.warm_max_tokens
+        if combined_reserve > args.output_reserve:
+            raise SystemExit(
+                f"initial output + warm append ({len(warm_append_ids)} tokens) + warm output "
+                f"requires {combined_reserve} reserved tokens; only {args.output_reserve} available"
+            )
     slots = http_json(base + "/slots", api_key=key)
     if not isinstance(slots, list) or not slots:
         raise SystemExit("server returned no slots")
@@ -651,6 +772,16 @@ def benchmark(args: argparse.Namespace) -> int:
         if log_path.is_file():
             trace = read_cold_trace(log_path, log_offset)
             startup_log["text"] = log_path.read_text(errors="replace")[-args.log_tail_chars:]
+    warm_append_result = None
+    if args.warm_append is not None:
+        if not full_prefill_proven:
+            warm_append_result = {"enabled": True, "passed": False,
+                                  "error": "initial full prefill was not proven; warm append skipped"}
+        else:
+            warm_append_result = run_warm_append(
+                base, key, ids, args.warm_append, warm_append_ids, args.warm_max_tokens,
+                args.seed, response, after_slots, args.context, args.output_reserve,
+            )
     output = {
         "profile": args.profile, "timestamp_unix": time.time(),
         "url": base, "prompt_token_ids_file": str(Path(args.tokens).resolve()),
@@ -671,6 +802,8 @@ def benchmark(args: argparse.Namespace) -> int:
         "server_process_before": process_before, "server_process_after": process_after,
         "startup_log": startup_log,
     }
+    if warm_append_result is not None:
+        output["warm_append"] = warm_append_result
     if args.append_boundary and full_prefill_proven:
         # A splittable completion prompt needs one position for prediction.
         boundary_tokens = args.context - 1
@@ -737,6 +870,8 @@ def benchmark(args: argparse.Namespace) -> int:
         append = output.get("append_boundary", {})
         if not append.get("boundary_accepted") or not append.get("overflow_check", {}).get("refused_or_truncated"):
             return 3
+    if args.warm_append is not None and not output.get("warm_append", {}).get("passed"):
+        return 6
     return 0
 
 
@@ -812,6 +947,9 @@ def parser() -> argparse.ArgumentParser:
     bp.add_argument("--require-cold", action="store_true", help="fail unless slot metrics or QSA tracing show selected cold data")
     bp.add_argument("--append-boundary", action="store_true", help="append to the completion prompt limit, then submit one overflow token")
     bp.add_argument("--require-boundary", action="store_true", help="fail unless the boundary is accepted and overflow is refused/truncated")
+    bp.add_argument("--warm-append", help="native-tokenized follow-up text to append after the initial completion")
+    bp.add_argument("--warm-max-tokens", type=int, default=256,
+                    help="warm append output cap (default: 256; combined with cold output and append in output reserve)")
     bp.add_argument("--log-tail-chars", type=int, default=200_000)
     bp.add_argument("--output", default="artifacts/qwen4-aco-run.json")
     bp.set_defaults(func=benchmark)
