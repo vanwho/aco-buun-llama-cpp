@@ -46,6 +46,43 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def load_grammar_file(path: str | None) -> tuple[str | None, str | None, str | None]:
+    """Return grammar text, resolved path and content hash, or empty identity."""
+    if path is None:
+        return None, None, None
+    grammar_path = Path(path).expanduser().resolve()
+    try:
+        raw = grammar_path.read_bytes()
+    except OSError as exc:
+        raise SystemExit(f"cannot read grammar file {grammar_path}: {exc}") from exc
+    if not raw.strip():
+        raise SystemExit(f"grammar file is empty: {grammar_path}")
+    try:
+        grammar = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SystemExit(f"grammar file is not UTF-8: {grammar_path}") from exc
+    return grammar, str(grammar_path), hashlib.sha256(raw).hexdigest()
+
+
+def completion_payload(ids: list[int], max_tokens: int, seed: int,
+                       grammar: str | None = None) -> dict:
+    payload = {
+        "prompt": ids, "n_predict": max_tokens, "temperature": 0,
+        "seed": seed, "cache_prompt": False, "return_tokens": True,
+    }
+    if grammar is not None:
+        payload["grammar"] = grammar
+    return payload
+
+
+def comparison_mismatches(control: dict, candidate: dict) -> tuple[list[str], dict]:
+    fields = ["prompt_token_ids_sha256", "prompt_tokens_requested", "context_tokens",
+              "output_reserve_tokens", "max_tokens", "seed", "grammar_sha256"]
+    mismatches = {key: {"control": control.get(key), "candidate": candidate.get(key)}
+                  for key in fields if control.get(key) != candidate.get(key)}
+    return fields, mismatches
+
+
 def model_files(directory: Path) -> list[Path]:
     return [directory / name for name in ARTIFACTS] + [directory / MTP_FILE]
 
@@ -532,6 +569,7 @@ def generate_prompt(args: argparse.Namespace) -> int:
 
 def benchmark(args: argparse.Namespace) -> int:
     ids = read_token_ids(Path(args.tokens))
+    grammar, grammar_file, grammar_hash = load_grammar_file(args.grammar_file)
     expected = args.expected_tokens
     if len(ids) != expected:
         raise SystemExit(f"refusing run: prompt has {len(ids)} IDs; required exactly {expected}")
@@ -575,10 +613,7 @@ def benchmark(args: argparse.Namespace) -> int:
     if sampler:
         sampler.start()
     try:
-        request_payload = {
-            "prompt": ids, "n_predict": args.max_tokens, "temperature": 0,
-            "seed": args.seed, "cache_prompt": False, "return_tokens": True,
-        }
+        request_payload = completion_payload(ids, args.max_tokens, args.seed, grammar)
         if args.stream_latency:
             response, stream_latency, elapsed = stream_completion(base + "/completion", request_payload, key)
         else:
@@ -624,6 +659,7 @@ def benchmark(args: argparse.Namespace) -> int:
         "empty_slot_before_request": True, "context_tokens": args.context,
         "output_reserve_tokens": args.output_reserve,
         "max_tokens": args.max_tokens, "seed": args.seed,
+        "grammar_file": grammar_file, "grammar_sha256": grammar_hash,
         "full_prefill_proven": full_prefill_proven,
         "expected_answer": expected_answer, "answer_matches": answer_matches,
         "wall_seconds": elapsed, "response": response,
@@ -707,10 +743,7 @@ def benchmark(args: argparse.Namespace) -> int:
 def compare_runs(args: argparse.Namespace) -> int:
     control = json.loads(Path(args.control).read_text())
     candidate = json.loads(Path(args.candidate).read_text())
-    fields = ["prompt_token_ids_sha256", "prompt_tokens_requested", "context_tokens",
-              "output_reserve_tokens", "max_tokens", "seed"]
-    mismatches = {key: {"control": control.get(key), "candidate": candidate.get(key)}
-                  for key in fields if control.get(key) != candidate.get(key)}
+    fields, mismatches = comparison_mismatches(control, candidate)
     c_wall = float(control.get("wall_seconds", 0) or 0)
     v_wall = float(candidate.get("wall_seconds", 0) or 0)
     comparison = {
@@ -774,6 +807,7 @@ def parser() -> argparse.ArgumentParser:
     bp.add_argument("--sample-resources", action="store_true", help="sample nvidia-smi and server RSS during the request")
     bp.add_argument("--sampler-interval", type=float, default=1.0, help="resource sampling period in seconds (default: 1)")
     bp.add_argument("--prompt-metadata", help="metadata JSON emitted by generate-prompt; enables expected-answer recording")
+    bp.add_argument("--grammar-file", help="optional GBNF file constraining completion; its content hash is recorded")
     bp.add_argument("--require-answer", action="store_true", help="fail unless completion contains metadata's expected answer")
     bp.add_argument("--require-cold", action="store_true", help="fail unless slot metrics or QSA tracing show selected cold data")
     bp.add_argument("--append-boundary", action="store_true", help="append to the completion prompt limit, then submit one overflow token")

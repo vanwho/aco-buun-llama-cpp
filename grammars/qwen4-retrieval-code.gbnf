@@ -1,0 +1,4 @@
+# A single uppercase label followed by a two-digit number. The grammar
+# constrains the response shape without containing the expected answer.
+root ::= code
+code ::= [A-Z]+ "-" [0-9] [0-9]

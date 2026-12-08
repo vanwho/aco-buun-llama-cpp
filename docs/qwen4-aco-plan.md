@@ -70,18 +70,13 @@ Use separate worktrees. Sol owns model, memory and server integration, Terra own
 
 **Terra** sweeps expert cache off, explicit budgets starting at 4–7 GiB, and automatic fit. Measure actual CPU expert execution, asynchronous admissions, overlap, PCIe traffic and n-gram reads across prefill and decode. Choose the fastest stable allocation under measured prefill, verification and slot-reuse peaks. Start with 512–1,024 MiB of device headroom and report observed minimum free VRAM. Count sustained swap I/O, locked and anonymous memory, and file-backed RSS separately. Schedule an exclusive hardware window for the finalists. The existing Qwen3.8 service already occupied most of this GPU during review.
 
-**Luna** ships the exact SM89 build and loaded library revisions, model hashes, command, smoke request, opt-in long test and machine-readable measurements. Record prompt token IDs, sampling settings, seeds, driver version and PCIe topology. The following is the *planned* command shape. `--kv-router qsa` still requires implementation. The example uses explicit draft types and disables context shifting. Start native with `--kv-pager off`, MTP off, and `-c 65536`, then add each feature after its gate. Verify the n-gram tensor's CPU placement on the pinned build.
-
-```sh
-llama-server -m "$MODEL_DIR/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" \
-  -md "$MODEL_DIR/mtp-Qwen4-35B-A3B-Q4_0.gguf" \
-  -ngl 999 --cpu-moe --moe-cache 4096 -fa on --fit off \
-  -c 1048576 -np 1 -b 1024 -ub 128 --no-context-shift \
-  -ctk turbo4 -ctv turbo4 -ctkd turbo4 -ctvd turbo4 \
-  --spec-type draft-mtp --spec-draft-kv-device gpu --spec-draft-n-max 2 \
-  --kv-pager selective --kv-router qsa --kv-page-size 256 --kv-hot-pages 256 \
-  --kv-gen-tail 12288 --jinja
-```
+**Luna** owns the reproducible SM89 build, model hashes, launch settings,
+smoke request, opt-in long test and machine-readable measurements. Record the
+loaded library revisions, prompt token IDs, sampling settings, seeds, driver
+version and PCIe topology. The [benchmark guide](qwen4-aco-benchmark.md)
+provides the implemented `--kv-router qsa` profiles, native controls and
+measured 4080 settings. Verify the n-gram tensor's CPU placement when changing
+model revisions.
 
 ## Release evidence
 

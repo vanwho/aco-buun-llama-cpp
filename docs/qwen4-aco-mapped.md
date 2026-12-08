@@ -1,0 +1,70 @@
+# Qwen4 ACO with CUDA-mapped host memory
+
+The mapped profile keeps the 65,536-row Turbo4 hot ring and the global
+pooled index on the RTX 4080. It lets CUDA copy selected cold Turbo4 rows
+directly from the host archive and update raw F16 index keys in place. The
+1M allocation pins 5,280 MiB for the archive and 2,560 MiB for the raw keys.
+The startup log shows the actual buffer type for each allocation. When
+mapped memory is unavailable, the profile uses ordinary host backing.
+
+Build the [mapped CUDA branch](https://github.com/vanwho/aco-buun-llama-cpp/tree/codex/qwen4-qsa-mapped-archive)
+with the [SM89 instructions](qwen4-aco-benchmark.md). Use the [IQ3_XXS trunk
+with IQ4_NL embeddings](qwen4-ista-iq4-ple.md) for the measured placement.
+The model has embedded GPU MTP. A draft microbatch limit of 32 reduces its
+compute reserve while the target continues to prefill with a 64-token
+microbatch.
+
+```sh
+LLAMA_QWEN4_COMPACT_INDEX=1 LLAMA_QWEN4_QSA_HOST_RAW=1 LLAMA_QWEN4_QSA_LAZY_HOST=1 \
+LLAMA_QWEN4_QSA_MAPPED_ARCHIVE=1 LLAMA_QWEN4_QSA_MAPPED_RAW=1 LLAMA_MTP_UBATCH=32 \
+build-aco/bin/llama-server \
+  -m "$MODEL_DIR/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" \
+  -ngl 999 --n-cpu-moe 11 --moe-cache off --no-repack --fit off \
+  -ot 'per_layer_token_embd=CPU,^token_embd\.weight$=CPU' --lazy-mode on \
+  -fa on -np 1 -b 1024 -ub 64 --no-context-shift --ctx-checkpoints 0 \
+  --cache-ram 0 --no-warmup -c 1048576 --host 127.0.0.1 --port 8080 --metrics \
+  -ctk turbo4 -ctv turbo4 -ctkd turbo4 -ctvd turbo4 \
+  --spec-type draft-mtp --spec-draft-kv-device gpu --spec-draft-n-max 2 \
+  --kv-pager selective --kv-router qsa --kv-page-size 256 \
+  --kv-hot-pages 256 --kv-gen-tail 12288 --jinja
+```
+
+The fastest 69,632-token run used `--n-cpu-moe 10` and left 42 MiB free at
+peak. The launch above uses 11 CPU expert layers to leave more room for
+desktop GPU allocations.
+
+## RTX 4080 results
+
+These are individual measurements with the same 69,632-token prompt, 65,536
+hot rows, 1,048,576 configured positions and Turbo4 for both caches. Every
+run retrieved `ORCHID-47` from position 2,811 after hot-ring eviction. The
+warm append measured 128 generated tokens after 20 new input tokens.
+
+| Profile | GPU peak | Prefill | First decode | Warm decode |
+|---|---:|---:|---:|---:|
+| CPU staging and 11 CPU expert layers | 15,865 MiB | 134.02 tok/s | 2.35 tok/s | 11.38 tok/s |
+| Mapped Turbo4 archive and 11 CPU expert layers | 15,827 MiB | 191.96 tok/s | 2.90 tok/s | 10.88 tok/s |
+| Mapped archive and raw keys, 10 CPU expert layers, draft ubatch 32 | 15,951 MiB | 599.45 tok/s | 7.79 tok/s | 16.45 tok/s |
+
+The mapped archive alone emitted the same greedy tokens as CPU staging in
+both requests and eliminated packed cold staging in the trace. Disk cache
+warmth varied during startup and early prefill. The final row combines the
+raw-index placement, an extra GPU expert layer and the smaller draft buffer.
+
+With the same 61,440-token all-hot prompt and 11 CPU expert layers, the
+resident 64K profile processed 554.90 prompt tok/s and generated 16.45 warm
+tok/s. The CPU-staged 1M ACO profile processed 219.57 prompt tok/s and
+generated 18.78 warm tok/s with identical output tokens.
+
+## CUDA regressions
+
+```sh
+cmake --build build-aco --target llama-server test-llama-archs test-qwen4-qsa-mapped-checkpoint
+LLAMA_TEST_QSA_CUDA=1 LLAMA_TEST_QSA_MAPPED_RAW=1 LLAMA_TEST_QSA_MAPPED_CHECKPOINT=1 \
+  ctest --test-dir build-aco -R '^test-qwen4-qsa-cuda$' --output-on-failure
+```
+
+The regression checks two selection budgets across hot-ring wrap and slot
+reuse. The checkpoint coverage verifies byte-identical restored state and
+resumed logits, including mapped raw keys. Full snapshots copy mapped
+storage into pageable host memory.

@@ -108,6 +108,11 @@ host raw-key pages acquire physical memory on first use. Full occupancy still
 needs memory for all active rows. CUDA cold-row parity and host checkpoint
 roundtrips passed with this option enabled.
 
+The separate native CPU target control used the same target and sidecar with
+`-ngl 0 -ngld 999 --no-kv-offload --spec-draft-kv-device gpu`. Its startup log
+showed target KV on the CPU and Turbo4 draft KV on CUDA. A four-token
+completion verified and rejected all three draft proposals.
+
 ## Prompt and empty-slot gate
 
 Generate a reproducible synthetic smoke or 1M gate prompt through the loaded
@@ -214,6 +219,26 @@ Pass the generator's `.meta.json` via `--prompt-metadata` to record whether the
 completion contains its expected fact answer. Use `--require-answer` on a
 retention run with enough output tokens for the full expected answer.
 
+For a concise retrieval response, `grammars/qwen4-retrieval-code.gbnf`
+restricts output to an uppercase label followed by a hyphen and digits. It does
+not include the expected value, so the model still has to retrieve the code
+from the prompt. Attach it as an optional request constraint:
+
+```sh
+python3 scripts/qwen4_aco.py benchmark \
+  --url http://127.0.0.1:8080 --tokens artifacts/qwen4-1m-token-ids.json \
+  --prompt-metadata artifacts/qwen4-1m-token-ids.json.meta.json \
+  --grammar-file grammars/qwen4-retrieval-code.gbnf \
+  --max-tokens 48 --require-answer --stream-latency \
+  --output artifacts/qwen4-aco-1m-recall.json
+```
+
+The benchmark sends the GBNF text in `/completion`, and records the resolved
+file path and SHA256 of its contents. `compare` requires matching grammar
+hashes as well as matching prompt, context, output limit and seed. Runs without
+a grammar keep their original request payload and record a null grammar hash.
+Apply the same grammar file to both members of a matched comparison.
+
 To check append admission and overflow, use a small fixture first or a fresh
 context-sized run. This mode requires `--max-tokens 0` and appends the same
 valid token ID through the server's maximum splittable completion prompt
@@ -260,5 +285,27 @@ positions, a 6,144 MiB expert cache budget and a 64-token microbatch.
 The 69,632-token run returned `ORCHID-47` from a fact near position 2,800
 and accepted four draft proposals. The starter profile also returned the
 expected fact with a 4,096-token prompt and a 1,024-row hot ring. Its trace
-confirmed selected rows were gathered from host RAM. The full 1M prefill and
-near-1M throughput target are separate release gates.
+confirmed selected rows were gathered from host RAM.
+
+### Full-context diagnostic
+
+Build `c1b52ae12` processed all 1,036,288 input IDs from an empty slot in
+14,530.66 seconds at 71.32 tok/s. The run used 65,536 GPU-hot rows, host raw
+index keys, 26 CPU expert layers, a 2,048 MiB expert cache, and the external
+GPU MTP sidecar. Host traces confirmed selected cold rows were read. The
+server generated 24 tokens, accepted seven of 30 draft proposals, and
+reported 0.15 tok/s decode. The response reached the token cap while
+describing the authoritative record, before it returned the required code.
+
+Device-wide peak use was 15,491 MiB with 502 MiB minimum free. Server peak
+RSS was 18.63 GiB and peak swap was 2.32 GiB. This was a traced diagnostic
+with host I/O pressure at the decode frontier. It establishes full prefill,
+host-backed attention, and generation on the 4080. The expected-answer and
+near-1M throughput targets remain open.
+
+A follow-up on the same live slot reused 1,036,311 cached tokens, processed
+20 new prompt tokens, then generated 256 tokens at 1.49 tok/s. The observed
+median and p95 inter-token gaps were 0.58 s and 1.99 s. MTP accepted 121 of
+268 proposals. The subsequent append reached 1,048,575 input tokens and
+the server returned HTTP 400 with `exceed_context_size_error` for one
+additional input token.
