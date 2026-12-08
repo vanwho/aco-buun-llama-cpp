@@ -91,7 +91,7 @@ def accepted_output_prefix(prompt_ids: list[int], response: dict, slots: list) -
     if len(matching) != 1:
         raise ValueError(f"completion slot {slot_id} is not uniquely present in /slots")
     slot = matching[0]
-    if slot.get("is_processing"):
+    if slot.get("is_processing") is not False:
         raise ValueError(f"completion slot {slot_id} is still processing")
     cached_total = slot.get("n_prompt_tokens")
     if not isinstance(cached_total, int):
@@ -121,15 +121,17 @@ def run_warm_append(base: str, api_key: str | None, prompt_ids: list[int], appen
     }
     try:
         slot_id, accepted_ids, slot_before = accepted_output_prefix(prompt_ids, initial_response, initial_slots)
+        if slot_before.get("n_ctx") != context:
+            raise ValueError(f"completion slot {slot_id} changed context size")
         reused_prefix = prompt_ids + accepted_ids
         combined_prompt = reused_prefix + append_ids
         if len(combined_prompt) + max_tokens > context:
             raise ValueError("warm append plus output exceeds configured context")
-        if max_tokens + len(append_ids) > output_reserve:
-            raise ValueError("warm append tokens plus warm output exceed the declared output reserve")
+        if len(accepted_ids) + len(append_ids) + max_tokens > output_reserve:
+            raise ValueError("initial output, warm append and warm output exceed the declared output reserve")
 
         payload = completion_payload(combined_prompt, max_tokens, seed)
-        payload["cache_prompt"] = True
+        payload.update({"cache_prompt": True, "id_slot": slot_id, "ignore_eos": True})
         response, latency, elapsed = stream_completion(base + "/completion", payload, api_key)
         timings = response.get("timings") or {}
         actual_cache = timings.get("cache_n")
@@ -137,16 +139,18 @@ def run_warm_append(base: str, api_key: str | None, prompt_ids: list[int], appen
         after_slots = http_json(base + "/slots", api_key=api_key)
         warm_slot_matches = [slot for slot in after_slots if slot.get("id") == slot_id] if isinstance(after_slots, list) else []
         warm_tokens = response.get("tokens")
-        exact_warm_tokens = (isinstance(warm_tokens, list)
+        exact_warm_tokens = (isinstance(warm_tokens, list) and len(warm_tokens) == max_tokens
                              and all(isinstance(t, int) for t in warm_tokens)
-                             and response.get("tokens_predicted") == len(warm_tokens))
+                             and response.get("tokens_predicted") == max_tokens)
         checks = {
             "same_slot": response.get("id_slot") == slot_id,
             "not_truncated": response.get("stop") is True and response.get("truncated") is False,
             "exact_warm_token_ids": exact_warm_tokens,
             "cache_reused_measured_prefix": actual_cache == len(reused_prefix),
             "prompt_evaluated_append_only": actual_prompt == len(append_ids),
-            "slot_remains_live": len(warm_slot_matches) == 1 and not warm_slot_matches[0].get("is_processing"),
+            "slot_remains_live": len(warm_slot_matches) == 1
+                and warm_slot_matches[0].get("is_processing") is False
+                and warm_slot_matches[0].get("n_ctx") == context,
         }
         result.update({
             "slot_id": slot_id,
@@ -158,7 +162,7 @@ def run_warm_append(base: str, api_key: str | None, prompt_ids: list[int], appen
             "append_tokens_expected": len(append_ids),
             "combined_prompt_tokens": len(combined_prompt),
             "request_settings": {"n_predict": max_tokens, "temperature": 0, "seed": seed,
-                                 "cache_prompt": True, "stream": True},
+                                 "cache_prompt": True, "ignore_eos": True, "stream": True},
             "tokens": warm_tokens,
             "timings": timings,
             "response": response,

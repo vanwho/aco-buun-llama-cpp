@@ -211,7 +211,8 @@ IDs and a recognized, idle slot. The live slot's `n_prompt_tokens` determines
 how many generated IDs were committed; it may differ by zero or one from the
 returned count, allowing the final sampled token to remain uncommitted. If MTP
 reports a committed count, it must agree with the live slot. The warm request
-reuses that verified prefix with `cache_prompt=true` and streams its response.
+reuses that verified prefix with `cache_prompt=true` and streams a fixed
+number of output tokens with EOS ignored.
 It passes only when the server reports `cache_n` equal to the full measured
 prefix, `prompt_n` equal to the appended token count, the same slot, and exact
 warm response IDs. Warm response tokens, timings, inter-token latency, request

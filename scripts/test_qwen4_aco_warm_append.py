@@ -20,7 +20,7 @@ class WarmAppendTest(unittest.TestCase):
             "stop": True, "truncated": False,
             "mtp_request_counters": {"committed": 1},
         }
-        live_before = [{"id": 7, "is_processing": False, "n_prompt_tokens": 3}]
+        live_before = [{"id": 7, "is_processing": False, "n_prompt_tokens": 3, "n_ctx": 64}]
         slot_id, accepted, slot = qwen4_aco.accepted_output_prefix(prompt, initial, live_before)
         self.assertEqual((slot_id, accepted), (7, [3]))
         self.assertEqual(slot, live_before[0])
@@ -30,19 +30,21 @@ class WarmAppendTest(unittest.TestCase):
             "id_slot": 7, "stop": True, "truncated": False,
             "timings": {"cache_n": 3, "prompt_n": 2, "predicted_n": 2},
         }
-        live_after = [{"id": 7, "is_processing": False, "n_prompt_tokens": 5}]
+        live_after = [{"id": 7, "is_processing": False, "n_prompt_tokens": 6, "n_ctx": 64}]
 
         def fake_stream(url, payload, api_key):
             self.assertEqual(url, "http://mock/completion")
             self.assertEqual(payload["prompt"], [1, 2, 3, 9, 10])
             self.assertTrue(payload["cache_prompt"])
-            self.assertEqual(payload["n_predict"], 16)
+            self.assertTrue(payload["ignore_eos"])
+            self.assertEqual(payload["id_slot"], 7)
+            self.assertEqual(payload["n_predict"], 2)
             return warm_response, {"enabled": True, "token_count": 2, "per_token_latency_p95_seconds": 0.1}, 0.25
 
         with patch.object(qwen4_aco, "stream_completion", side_effect=fake_stream), \
              patch.object(qwen4_aco, "http_json", return_value=live_after):
             result = qwen4_aco.run_warm_append(
-                "http://mock", None, prompt, "later", [9, 10], 16, 42,
+                "http://mock", None, prompt, "later", [9, 10], 2, 42,
                 initial, live_before, 64, 32,
             )
         self.assertTrue(result["passed"])
