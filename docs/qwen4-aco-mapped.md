@@ -85,6 +85,9 @@ An eight-second CPU profile during the second warm request attributed
 speculative rollback. This run establishes full-length recall and slot
 reuse. The 20 tok/s near-1M engineering target remains open.
 
+The [retention fixture commands](qwen4-aco-benchmark.md#prompt-and-empty-slot-gate)
+reproduce the exact code-only prompt used in this run.
+
 ## CUDA regressions
 
 ```sh

@@ -661,13 +661,11 @@ def replace_with_code_only_query(ids: list[int], facts: dict, query_ids: list[in
     updated = dict(facts)
     if delta >= 0:
         new_start = start - delta
-        if new_start <= anchor_end:
+        if new_start < anchor_end:
             raise ValueError("code-only query would overlap a buried fact or distractor")
         result = ids[:new_start] + list(query_ids)
     else:
         needed = -delta
-        if start - needed <= anchor_end:
-            raise ValueError("not enough safe filler to expand the prompt before its query")
         fill_start = max(anchor_end, start - 32)
         fill = ids[fill_start:start]
         if not fill:
