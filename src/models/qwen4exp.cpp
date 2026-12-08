@@ -976,8 +976,11 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     // it. Keep every token for the target handoff when requested unmasked, but
     // retain the ordinary output-row crop for logits and masked draft chaining.
     if (cparams.embeddings_nextn) {
-        cb(res_hc, "h_nextn", -1);
-        res->t_h_nextn = res_hc;
+        // Hidden-state consumers address one full hyper-connection residual per token.
+        ggml_tensor * h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+        cb(h_nextn, "h_nextn", -1);
+        res->t_h_nextn = h_nextn;
+        ggml_build_forward_expand(gf, h_nextn);
     }
 
     if (inp_out_ids && keep_full_nextn) {
