@@ -171,7 +171,8 @@ public:
                 const llama_memory_vbr_params & vbr = {},
                 // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
-                 const struct llama_kv_pager_snapshot * pager_plan = nullptr);
+                 const struct llama_kv_pager_snapshot * pager_plan = nullptr,
+                          bool   lazy_cpu_backing = false);
 
     // Compatibility overload for fixed caches that only supply a name tag.
     llama_kv_cache(

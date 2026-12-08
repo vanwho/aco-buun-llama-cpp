@@ -5,6 +5,7 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include <cstdlib>
 #include <limits>
 #include <utility>
 
@@ -148,6 +149,11 @@ llama_memory_hybrid::mutation_scope::~mutation_scope() {
 // llama_memory_hybrid
 //
 
+bool llama_qsa_lazy_host_backing() {
+    const char * enabled = std::getenv("LLAMA_QWEN4_QSA_LAZY_HOST");
+    return enabled != nullptr && enabled[0] == '1' && enabled[1] == '\0';
+}
+
 llama_memory_hybrid::llama_memory_hybrid(
         const llama_model & model,
                             /* attn */
@@ -195,7 +201,8 @@ llama_memory_hybrid::llama_memory_hybrid(
         nullptr,
         vbr,
         "",
-        pager_plan
+        pager_plan,
+        host_attention && llama_qsa_lazy_host_backing()
     )),
     mem_recr(new llama_memory_recurrent(
         model,

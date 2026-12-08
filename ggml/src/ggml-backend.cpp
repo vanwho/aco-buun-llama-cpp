@@ -110,6 +110,10 @@ void ggml_moe_cache_unregister(const void * owner) {
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 #ifdef __APPLE__
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -3674,6 +3678,43 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
     };
 
     return &ggml_backend_cpu_buffer_type;
+}
+
+#if defined(__linux__)
+static ggml_backend_buffer_t ggml_backend_cpu_lazy_alloc_buffer(ggml_backend_buffer_type_t, size_t size) {
+    void * data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (data == MAP_FAILED) {
+        return nullptr;
+    }
+    auto iface = ggml_backend_cpu_buffer_i;
+    iface.free_buffer = [](ggml_backend_buffer_t buffer) {
+        munmap(buffer->context, buffer->size);
+    };
+    iface.clear = [](ggml_backend_buffer_t buffer, uint8_t value) {
+        // The entire mapping is ours. A discarded private anonymous page is
+        // demand-zero; preserve clear semantics even if the VMA is locked.
+        if (value != 0 || madvise(buffer->context, buffer->size, MADV_DONTNEED) != 0) {
+            ggml_backend_cpu_buffer_clear(buffer, value);
+        }
+    };
+    return ggml_backend_buffer_init(ggml_backend_cpu_buffer_type(), iface, data, size);
+}
+#endif
+
+ggml_backend_buffer_t ggml_backend_alloc_ctx_tensors_cpu_lazy(struct ggml_context * ctx) {
+#if defined(__linux__)
+    // Use the ordinary CPU layout and expose the ordinary CPU buffer type to
+    // the scheduler. Only the backing allocator and whole-buffer clear differ.
+    static auto buft = [] {
+        auto type = *ggml_backend_cpu_buffer_type();
+        type.iface.alloc_buffer = ggml_backend_cpu_lazy_alloc_buffer;
+        return type;
+    }();
+    return ggml_backend_alloc_ctx_tensors_from_buft(ctx, &buft);
+#else
+    GGML_UNUSED(ctx);
+    return nullptr;
+#endif
 }
 
 static const char * ggml_backend_cpu_buffer_from_ptr_type_get_name(ggml_backend_buffer_type_t buft) {

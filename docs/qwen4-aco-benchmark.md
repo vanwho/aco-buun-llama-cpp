@@ -8,7 +8,8 @@ unless those actions are explicitly requested.
 
 ```sh
 cmake -S . -B build-aco -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DLLAMA_BUILD_TESTS=ON
+  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DLLAMA_BUILD_TESTS=ON \
+  -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
 cmake --build build-aco --target llama-server test-llama-archs \
   test-cuda-fattn-paged-turbo4 test-ggml-get-rows-encoded
 ```
@@ -101,6 +102,11 @@ eight tokens with GPU MTP at 1M configured positions. The cold-row parity
 regression also passed with host raw-key placement enabled. The draft model
 and its KV use CUDA. On the recorded build, its hidden-state handoff during
 long prefill fell back to a host copy.
+
+On Linux, `LLAMA_QWEN4_QSA_LAZY_HOST=1` also lets the host archive and any
+host raw-key pages acquire physical memory on first use. Full occupancy still
+needs memory for all active rows. CUDA cold-row parity and host checkpoint
+roundtrips passed with this option enabled.
 
 ## Prompt and empty-slot gate
 

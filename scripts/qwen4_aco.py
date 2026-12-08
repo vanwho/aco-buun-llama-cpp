@@ -123,7 +123,8 @@ def launch(args: argparse.Namespace) -> int:
         argv.extend(["-lv", "4"])
     env.setdefault("LLAMA_QWEN4_COMPACT_INDEX", "1")
     settings = [f"{name}={shlex.quote(env[name])}" for name in (
-        "LLAMA_QWEN4_COMPACT_INDEX", "LLAMA_QWEN4_QSA_HOST_RAW", "LLAMA_QSA_TRACE_COLD",
+        "LLAMA_QWEN4_COMPACT_INDEX", "LLAMA_QWEN4_QSA_HOST_RAW",
+        "LLAMA_QWEN4_QSA_LAZY_HOST", "LLAMA_QSA_TRACE_COLD",
     ) if name in env]
     print(" ".join([*settings, shlex.join(argv)]), flush=True)
     if args.execute:
