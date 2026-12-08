@@ -1210,6 +1210,10 @@ bool llama_memory_hybrid_idx_context::uses_qsa_host_raw() const {
     return mem != nullptr && mem->qsa_host_raw;
 }
 
+ggml_backend_dev_t llama_memory_hybrid_idx_context::get_qsa_mapped_archive_device() const {
+    return mem == nullptr ? nullptr : mem->get_mem_attn()->get_mapped_host_device();
+}
+
 llama_memory_hybrid_idx_context::kpool_access::kpool_access(
         ggml_context * ctx, ggml_tensor * k, ggml_tensor * compact, int64_t n_embd) : ctx(ctx) {
     if (compact != nullptr) {

@@ -172,7 +172,8 @@ public:
                 // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
                  const struct llama_kv_pager_snapshot * pager_plan = nullptr,
-                          bool   lazy_cpu_backing = false);
+                          bool   lazy_cpu_backing = false,
+    ggml_backend_buffer_type_t   mapped_host_buft = nullptr);
 
     // Compatibility overload for fixed caches that only supply a name tag.
     llama_kv_cache(
@@ -512,6 +513,7 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     uint32_t get_layer_physical_rows(int32_t il) const noexcept;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_backend_dev_t get_mapped_host_device() const { return mapped_host_device; }
     llama_turbo_meansub_ref get_turbo_meansub_ref(int32_t il) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
@@ -892,6 +894,8 @@ private:
         ggml_tensor & output) const noexcept;
     void vbr_import_set_unit_type_noalloc(
         uint32_t logical_unit, ggml_type type) noexcept;
+
+    ggml_backend_dev_t mapped_host_device = nullptr;
 
     const llama_model & model;
     const llama_hparams & hparams;

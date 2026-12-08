@@ -154,6 +154,28 @@ bool llama_qsa_lazy_host_backing() {
     return enabled != nullptr && enabled[0] == '1' && enabled[1] == '\0';
 }
 
+static ggml_backend_buffer_type_t qsa_mapped_archive_buffer_type(const llama_model & model, bool host_attention) {
+    const char * mode = std::getenv("LLAMA_QWEN4_QSA_MAPPED_ARCHIVE");
+    if (!host_attention || mode == nullptr || mode[0] != '1' || mode[1] != '\0') {
+        return nullptr;
+    }
+    using get_buffer_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+    if (model.devices.size() == 1 && !model.devices[0].is_meta) {
+        auto * dev = model.devices[0].dev;
+        auto * reg = ggml_backend_dev_backend_reg(dev);
+        if (reg != nullptr) {
+            auto * get_buffer_type = reinterpret_cast<get_buffer_type_fn>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_qsa_mapped_buffer_type_v1"));
+            auto * buft = get_buffer_type == nullptr ? nullptr : get_buffer_type(dev);
+            if (buft != nullptr && ggml_backend_buft_is_host(buft) && ggml_backend_buft_get_device(buft) == dev) {
+                return buft;
+            }
+        }
+    }
+    LLAMA_LOG_WARN("%s: CUDA mapped QSA archive unavailable, using the CPU archive\n", __func__);
+    return nullptr;
+}
+
 llama_memory_hybrid::llama_memory_hybrid(
         const llama_model & model,
                             /* attn */
@@ -202,7 +224,8 @@ llama_memory_hybrid::llama_memory_hybrid(
         vbr,
         "",
         pager_plan,
-        host_attention && llama_qsa_lazy_host_backing()
+        host_attention && llama_qsa_lazy_host_backing(),
+        qsa_mapped_archive_buffer_type(model, host_attention)
     )),
     mem_recr(new llama_memory_recurrent(
         model,

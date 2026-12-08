@@ -1054,6 +1054,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
     return ggml_mul(ctx0, normalized, gated);
 }
 
+static ggml_backend_t qwen4_qsa_mapped_archive_backend(
+        ggml_backend_sched_t sched, const llama_memory_hybrid_idx_context & mctx) {
+    auto * device = mctx.get_qsa_mapped_archive_device();
+    if (device == nullptr) {
+        return nullptr;
+    }
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        auto * backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(backend) == device) {
+            return backend;
+        }
+    }
+    GGML_ABORT("mapped QSA archive has no owning CUDA scheduler backend");
+}
+
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
     llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
@@ -1105,6 +1120,12 @@ public:
     uint32_t hot_rows = 0;
     bool all_hot = false;
 
+    struct archive_trace_params {
+        size_t row_bytes;
+        bool mapped;
+    };
+    std::vector<archive_trace_params> archive_trace;
+
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
@@ -1145,6 +1166,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new(n_tokens);
     inp->hot_rows = mctx_hyb->get_qsa_hot_rows();
     inp->all_hot = mctx_hyb->qsa_all_hot();
+    if (inp->hot_rows != 0 && std::getenv("LLAMA_QSA_TRACE_COLD") != nullptr) {
+        inp->archive_trace.resize(hparams.n_layer_all);
+    }
     if (inp->hot_rows != 0) {
         inp->hot_write_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
         inp->hot_map = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, inp->n_kv);
@@ -1377,8 +1401,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         const auto & k_idxs = inp->get_k_idxs();
         const auto & v_idxs = inp->get_v_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+        auto * archive_k = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+        auto * archive_v = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
+        if (auto * mapped = qwen4_qsa_mapped_archive_backend(sched, *inp_kpool->mctx)) {
+            ggml_backend_sched_set_tensor_backend(sched, archive_k, mapped);
+            ggml_backend_sched_set_tensor_backend(sched, archive_v, mapped);
+        }
+        ggml_build_forward_expand(gf, archive_k);
+        ggml_build_forward_expand(gf, archive_v);
         if (inp_kpool->hot_rows) {
             const auto [hot_k, hot_v] = inp_kpool->mctx->get_qsa_hot_layer(il);
             auto * k_rows = ggml_view_2d(ctx0, k_cur, hot_k->ne[0], k_cur->ne[2], k_cur->nb[2], 0);
@@ -1426,7 +1456,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
         llm_graph_input_attn_kv * inp,
         ggml_tensor *             q_cur,
         const qsa_selection &     sel,
-        const llm_graph_input_kpool * inp_kpool,
+        llm_graph_input_kpool *       inp_kpool,
         float                     kq_scale,
         int                       il) {
     const auto * mctx_cur = inp->mctx;
@@ -1480,26 +1510,31 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
     const bool mixed = hot_ids && !inp_kpool->all_hot;
     ggml_backend_t archive_backend = nullptr;
     if (mixed) {
-        // Keep the full archive on its CPU backend. Only packed selected rows
-        // cross the backend boundary, and dead entries carry no softmax mass.
         const int cpu_index = ggml_backend_sched_get_n_backends(sched) - 1;
-        archive_backend = ggml_backend_sched_get_backend(sched, cpu_index);
-        GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(archive_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU);
-        if (std::getenv("LLAMA_QSA_TRACE_COLD") != nullptr) {
-            archive_ids = ggml_map_custom3(ctx0, archive_ids, k_cells, v_cells,
-                [](ggml_tensor * dst, const ggml_tensor * ids, const ggml_tensor * k, const ggml_tensor * v, int ith, int, void *) {
+        auto * cpu = ggml_backend_sched_get_backend(sched, cpu_index);
+        GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(cpu)) == GGML_BACKEND_DEVICE_TYPE_CPU);
+        auto * mapped = qwen4_qsa_mapped_archive_backend(sched, *inp_kpool->mctx);
+        // A mapped archive feeds selected encoded rows directly to the owning
+        // CUDA backend. The ordinary CPU archive still packs rows on the host.
+        archive_backend = mapped != nullptr ? mapped : cpu;
+        if (!inp_kpool->archive_trace.empty()) {
+            // Pass only the IDs across the trace split, never archive tensor data.
+            auto & trace = inp_kpool->archive_trace.at(il);
+            trace = { k_cells->nb[1] + v_cells->nb[1], mapped != nullptr };
+            archive_ids = ggml_map_custom1(ctx0, archive_ids,
+                [](ggml_tensor * dst, const ggml_tensor * ids, int ith, int, void * userdata) {
                     if (ith != 0) {
                         return;
                     }
+                    const auto & trace = *static_cast<const llm_graph_input_kpool::archive_trace_params *>(userdata);
                     const auto * rows = static_cast<const int32_t *>(ids->data);
                     const size_t count = ggml_nelements(ids);
                     std::copy_n(rows, count, static_cast<int32_t *>(dst->data));
                     const size_t selected = std::count_if(rows, rows + count, [](int32_t row) { return row >= 0; });
-                    const size_t row_bytes = k->nb[1] + v->nb[1];
                     LLAMA_LOG_INFO("QSA host gather: cold_selected_rows=%zu cold_read_bytes=%zu cold_packed_bytes=%zu\n",
-                        selected, selected * row_bytes, count * row_bytes);
-                }, 1, nullptr);
-            ggml_backend_sched_set_tensor_backend(sched, archive_ids, archive_backend);
+                        selected, selected * trace.row_bytes, trace.mapped ? 0 : count * trace.row_bytes);
+                }, 1, &trace);
+            ggml_backend_sched_set_tensor_backend(sched, archive_ids, cpu);
         }
     }
     ggml_tensor * k_sel = encoded ? ggml_get_rows_encoded(ctx0, k_cells, archive_ids) : ggml_get_rows(ctx0, k_cells, archive_ids);

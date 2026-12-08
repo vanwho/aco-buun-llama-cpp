@@ -1048,7 +1048,8 @@ llama_kv_cache::llama_kv_cache(
     const llama_memory_vbr_params & vbr,
              const char *   name_tag,
     const struct llama_kv_pager_snapshot * pager_plan,
-                         bool   lazy_cpu_backing) :
+                         bool   lazy_cpu_backing,
+    ggml_backend_buffer_type_t   mapped_host_buft) :
     model(model), hparams(hparams), vbr_params_(vbr), v_trans(v_trans),
     unified(unified), n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
     other(static_cast<llama_kv_cache *>(mem_other)),
@@ -1702,6 +1703,14 @@ llama_kv_cache::llama_kv_cache(
             // buffers — the flag must come from the allocation path, not a pool.buf match
             is_vmm_buf = buf != nullptr;
         }
+        if (buf == nullptr && !hparams.no_alloc && mapped_host_buft != nullptr && buft == ggml_backend_cpu_buffer_type()) {
+            buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), mapped_host_buft);
+            if (buf != nullptr) {
+                mapped_host_device = ggml_backend_buft_get_device(mapped_host_buft);
+            } else {
+                LLAMA_LOG_WARN("%s: CUDA mapped QSA archive allocation failed, using the CPU archive\n", __func__);
+            }
+        }
         bool lazy_cpu_allocated = false;
         if (buf == nullptr && !hparams.no_alloc && lazy_cpu_backing && buft == ggml_backend_cpu_buffer_type()) {
             buf = ggml_backend_alloc_ctx_tensors_cpu_lazy(ctx.get());
@@ -1718,6 +1727,7 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB%s\n", __func__, ggml_backend_buffer_name(buf),
                 ggml_backend_buffer_get_size(buf)/1024.0/1024.0, is_vmm_buf ? " (VA; physical maps on demand)" :
+                mapped_host_device ? " (CUDA mapped pinned host pages)" :
                 lazy_cpu_allocated ? " (demand-zero anonymous pages)" : "");
 
         if (!is_vmm_buf) {

@@ -2682,7 +2682,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
         ggml_tensor * build_qsa_gather(llm_graph_input_attn_kv * inp, ggml_tensor * q_cur,
-                                      const qsa_selection & sel, const llm_graph_input_kpool * inp_kpool,
+                                      const qsa_selection & sel, llm_graph_input_kpool * inp_kpool,
                                       float kq_scale, int il);
         ggml_tensor * qsa_mask_cells = nullptr;
 
