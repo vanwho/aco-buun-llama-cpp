@@ -214,6 +214,26 @@ Pass the generator's `.meta.json` via `--prompt-metadata` to record whether the
 completion contains its expected fact answer. Use `--require-answer` on a
 retention run with enough output tokens for the full expected answer.
 
+For a concise retrieval response, `grammars/qwen4-retrieval-code.gbnf`
+restricts output to an uppercase label followed by a hyphen and digits. It does
+not include the expected value, so the model still has to retrieve the code
+from the prompt. Attach it as an optional request constraint:
+
+```sh
+python3 scripts/qwen4_aco.py benchmark \
+  --url http://127.0.0.1:8080 --tokens artifacts/qwen4-1m-token-ids.json \
+  --prompt-metadata artifacts/qwen4-1m-token-ids.json.meta.json \
+  --grammar-file grammars/qwen4-retrieval-code.gbnf \
+  --max-tokens 48 --require-answer --stream-latency \
+  --output artifacts/qwen4-aco-1m-recall.json
+```
+
+The benchmark sends the GBNF text in `/completion`, and records the resolved
+file path and SHA256 of its contents. `compare` requires matching grammar
+hashes as well as matching prompt, context, output limit and seed. Runs without
+a grammar keep their original request payload and record a null grammar hash.
+Apply the same grammar file to both members of a matched comparison.
+
 To check append admission and overflow, use a small fixture first or a fresh
 context-sized run. This mode requires `--max-tokens 0` and appends the same
 valid token ID through the server's maximum splittable completion prompt
