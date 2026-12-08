@@ -6,6 +6,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import sys
 
 import numpy as np
@@ -87,6 +88,19 @@ class Qwen4PleReplacementTest(unittest.TestCase):
             self.assertEqual(list(map(int, tensor.shape)), [32, 64])
             self.assertEqual(module.digest_array(tensor.data), module.digest_array(official_tensor.data))
             self.assertEqual(result["tensor_sha256"], module.digest_array(official_tensor.data))
+
+            interrupted = root / "interrupted.gguf"
+            original_link = module.os.link
+
+            def refuse_manifest(src, dst):
+                if dst.name.endswith(".manifest.json"):
+                    raise PermissionError("fixture refused manifest publication")
+                original_link(src, dst)
+
+            with patch.object(module.os, "link", side_effect=refuse_manifest):
+                with self.assertRaises(PermissionError):
+                    module.execute_repack(interrupted, official_tensor, split_fields, [32, 64], report)
+            self.assertEqual(list(root.glob("interrupted.gguf*")), [])
 
     def test_metadata_mismatch_is_rejected(self):
         class R:
