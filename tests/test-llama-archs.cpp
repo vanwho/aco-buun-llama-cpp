@@ -1254,6 +1254,85 @@ static void test_qwen4_kpool_remove_alias_cpu(llama_model * model) {
     std::puts("Qwen4 kpool shared representative refusal / valid prefix trims: PASS");
 }
 
+#ifndef _WIN32
+static void test_qwen4_compact_stale_tail_cpu(llama_model * model) {
+    auto params = llama_context_default_params();
+    params.n_ctx = 1280;
+    params.n_batch = params.n_ubatch = 64;
+    params.n_seq_max = 1;
+    params.n_rs_seq = 8;
+    params.n_threads = params.n_threads_batch = 2;
+    params.kv_unified = true;
+    params.offload_kqv = false;
+
+    const char * prior_compact = std::getenv("LLAMA_QWEN4_COMPACT_INDEX");
+    const bool had_compact = prior_compact != nullptr;
+    const std::string saved_compact = had_compact ? prior_compact : "";
+    GGML_ASSERT(setenv("LLAMA_QWEN4_COMPACT_INDEX", "1", 1) == 0);
+    llama_context_ptr incremental(llama_init_from_model(model, params));
+    llama_context_ptr full(llama_init_from_model(model, params));
+    GGML_ASSERT(incremental && full);
+    if (had_compact) {
+        GGML_ASSERT(setenv("LLAMA_QWEN4_COMPACT_INDEX", saved_compact.c_str(), 1) == 0);
+    } else {
+        GGML_ASSERT(unsetenv("LLAMA_QWEN4_COMPACT_INDEX") == 0);
+    }
+
+    const auto decode = [](llama_context * ctx, llama_pos start, int count, int salt) {
+        llama_batch batch = llama_batch_init(count, 0, 1);
+        for (int i = 0; i < count; ++i) {
+            common_batch_add(batch, 1 + (start + i + salt)%47, start + i, {0}, i + 1 == count);
+        }
+        GGML_ASSERT(llama_decode(ctx, batch) == 0);
+        llama_batch_free(batch);
+    };
+    const char * prior_tail = std::getenv("LLAMA_QWEN4_QSA_KPOOL_TAIL");
+    const bool had_tail = prior_tail != nullptr;
+    const std::string saved_tail = had_tail ? prior_tail : "";
+    constexpr llama_pos prefix = 1027;
+    constexpr llama_pos cut = prefix + 2; // The retained prefix ends inside a pool.
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    std::vector<float> logits;
+    for (auto * ctx : {incremental.get(), full.get()}) {
+        GGML_ASSERT(setenv("LLAMA_QWEN4_QSA_KPOOL_TAIL", ctx == incremental.get() ? "1" : "0", 1) == 0);
+        auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+        GGML_ASSERT(mem && mem->get_kpool() == 4 && mem->get_kpool_by_order());
+        auto * idx = mem->get_mem_idx();
+        GGML_ASSERT(idx && idx->get_k_storage(idx->get_layer_ids().front())->ne[0] == model->hparams.indexer_head_size);
+        for (llama_pos pos = 0; pos < prefix; pos += 64) {
+            // Mirror the server's no-op suffix trim at each prompt-batch boundary.
+            GGML_ASSERT(mem->seq_rm(0, pos, -1));
+            decode(ctx, pos, std::min<int>(64, prefix - pos), 0);
+        }
+        decode(ctx, prefix, 6, 1);
+        llama_synchronize(ctx);
+        GGML_ASSERT(!mem->try_seq_cp(0, 0, cut, -1));
+        GGML_ASSERT(mem->seq_rm_transient(0, cut, -1));
+        GGML_ASSERT(mem->mem_idx_stale_get()[0] == cut);
+        GGML_ASSERT(idx->seq_pos_max(0) == cut - 1);
+        if (ctx == full.get()) {
+            mem->index_state_restored(); // Force the reference down the whole-layout rebuild path.
+            GGML_ASSERT(mem->mem_idx_stale_get()[0] == 0);
+        }
+        decode(ctx, cut, 4, 17);
+        GGML_ASSERT(idx->seq_pos_max(0) == cut + 3);
+        const float * resumed = llama_get_logits_ith(ctx, -1);
+        GGML_ASSERT(resumed);
+        if (logits.empty()) {
+            logits.assign(resumed, resumed + n_vocab);
+        } else {
+            GGML_ASSERT(std::equal(logits.begin(), logits.end(), resumed));
+        }
+    }
+    if (had_tail) {
+        GGML_ASSERT(setenv("LLAMA_QWEN4_QSA_KPOOL_TAIL", saved_tail.c_str(), 1) == 0);
+    } else {
+        GGML_ASSERT(unsetenv("LLAMA_QWEN4_QSA_KPOOL_TAIL") == 0);
+    }
+    std::puts("Qwen4 compact k-pool stale tail vs. full rebuild: exact logits");
+}
+#endif
+
 // The loader admits only compress ratios in [1, 64], the k-pool width the index cache stores.
 static void test_qwen4_compress_ratio_admission_cpu(size_t seed) {
     const auto load_with_ratios = [&](const std::array<uint32_t, 2> & ratios) {
@@ -1515,6 +1594,9 @@ static void test_qwen4_indexed_cache_admission(const size_t seed) {
     gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
     auto model_and_ctx = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, {});
     test_qwen4_kpool_remove_alias_cpu(model_and_ctx.first.get());
+#ifndef _WIN32
+    test_qwen4_compact_stale_tail_cpu(model_and_ctx.first.get());
+#endif
     test_qwen4_compress_ratio_admission_cpu(seed);
 
     // Phase-0 VBR ownership/accounting contract. Qwen4's attention KV is the only storage whose

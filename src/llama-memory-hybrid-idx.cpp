@@ -969,6 +969,11 @@ uint32_t kpool_pad(uint32_t n_pool) {
     return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
 }
 
+bool kpool_env_enabled(const char * name) {
+    const char * value = std::getenv(name);
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
 // In order mode the rank alone places a token: cells sharing a position (M-RoPE images) have distinct ranks.
 int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, llama_pos pos, uint32_t cell) {
@@ -1031,9 +1036,37 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             }
         }
 
-        // the appended tail accounts for every cell only if nothing before it was dropped, but an edit can
-        // regroup a sequence without changing its cell count, so a stale sequence must rebuild regardless
-        if (sq.cells.size() != sp.size() || mem_idx_stale[s] != POS_CLEAN) {
+        // A positive stale position guarantees unchanged cells below it. The
+        // compact sequence groups by rank, so retain only complete pools in
+        // that prefix and rescan the group straddling the cut with the suffix.
+        const llama_pos stale = mem_idx_stale[s];
+        bool rebuilt_tail = false;
+        size_t retained_prefix = 0;
+        size_t replaced_tail = 0;
+        if (compact_index && s == 0 && stale != POS_CLEAN && stale > sq.pos_min &&
+                !sq.cells.empty() && !sp.empty() && sq.cells.front() == *sp.begin() &&
+                kpool_env_enabled("LLAMA_QWEN4_QSA_KPOOL_TAIL")) {
+            const auto cut = std::make_pair(stale, uint32_t(0));
+            const auto old_tail = std::lower_bound(sq.cells.begin(), sq.cells.end(), cut);
+            const auto new_tail = sp.lower_bound(cut);
+            const size_t prefix = old_tail - sq.cells.begin();
+            if (prefix > 0 && new_tail != sp.begin() && sq.cells[prefix - 1] == *std::prev(new_tail)) {
+                retained_prefix = prefix;
+                replaced_tail = sq.cells.size() - prefix;
+                sq.cells.erase(old_tail, sq.cells.end());
+                sq.cells.insert(sq.cells.end(), new_tail, sp.end());
+                if (sq.cells.size() == sp.size()) {
+                    const size_t kept_pools = prefix/kpool;
+                    GGML_ASSERT(kept_pools <= sq.pools.size());
+                    sq.pools.resize(kept_pools);
+                    sq.j_next = kept_pools*kpool;
+                    rebuilt_tail = true;
+                }
+            }
+        }
+
+        // A moved first cell or an unaccounted position change needs the full layout.
+        if (!rebuilt_tail && (sq.cells.size() != sp.size() || stale != POS_CLEAN)) {
             sq.cells.assign(sp.begin(), sp.end());
             sq.pools.clear();
             sq.j_next  = 0;
@@ -1043,6 +1076,30 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         // Pools start at the first valid token
         sq.j_next = kpool_visit(sq.cells, sq.j_next, kpool, hparams_idx.indexer_kpool_by_order,
                 [&](size_t j) { sq.pools.push_back((uint32_t) j); });
+
+        if (rebuilt_tail && kpool_env_enabled("LLAMA_QWEN4_QSA_KPOOL_VERIFY_TAIL")) {
+            kpool_layout::seq reference;
+            reference.strm = sq.strm;
+            reference.cells.assign(sp.begin(), sp.end());
+            reference.pos_min = reference.cells.empty() ? 0 : reference.cells.front().first;
+            reference.j_next = kpool_visit(reference.cells, 0, kpool, hparams_idx.indexer_kpool_by_order,
+                    [&](size_t j) { reference.pools.push_back((uint32_t) j); });
+
+            const auto cells = std::mismatch(sq.cells.begin(), sq.cells.end(), reference.cells.begin(), reference.cells.end());
+            const auto pools = std::mismatch(sq.pools.begin(), sq.pools.end(), reference.pools.begin(), reference.pools.end());
+            if (cells.first != sq.cells.end() || cells.second != reference.cells.end() ||
+                    pools.first != sq.pools.end() || pools.second != reference.pools.end() ||
+                    sq.j_next != reference.j_next || sq.pos_min != reference.pos_min) {
+                LLAMA_LOG_ERROR("QSA k-pool tail mismatch: stale=%d retained=%zu replaced=%zu cell_rank=%zu pool=%zu "
+                        "cursor=%zu/%zu pos_min=%d/%d; using full layout\n", stale, retained_prefix, replaced_tail,
+                        size_t(cells.first - sq.cells.begin()), size_t(pools.first - sq.pools.begin()),
+                        sq.j_next, reference.j_next, sq.pos_min, reference.pos_min);
+                sq = std::move(reference);
+            } else {
+                LLAMA_LOG_INFO("QSA k-pool tail verified: stale=%d retained=%zu replaced=%zu appended=%zu pools=%zu\n",
+                        stale, retained_prefix, replaced_tail, sq.cells.size() - retained_prefix, sq.pools.size());
+            }
+        }
 
         lay.n_pool_real += (uint32_t) sq.pools.size();
     }
