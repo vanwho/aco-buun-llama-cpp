@@ -3118,6 +3118,79 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
     return &ggml_backend_cuda_buffer_type_host;
 }
 
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Explicit, opt-in archive memory. This is intentionally separate from CUDA_Host:
+// only callers that understand mapped-memory scheduling may select it.
+static const char * ggml_backend_cuda_qsa_mapped_name(ggml_backend_buffer_type_t) {
+    return "CUDA_QSA_Mapped";
+}
+static bool ggml_backend_buft_is_qsa_mapped(ggml_backend_buffer_type_t buft) {
+    return buft && buft->iface.get_name == ggml_backend_cuda_qsa_mapped_name;
+}
+static void ggml_cuda_qsa_mapped_sync(ggml_backend_buffer_t buffer) {
+    auto * ctx = (ggml_backend_cuda_buffer_type_context *) buffer->buft->context;
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+}
+static void ggml_cuda_qsa_mapped_free(ggml_backend_buffer_t buffer) {
+    ggml_cuda_qsa_mapped_sync(buffer);
+    CUDA_CHECK(cudaFreeHost(buffer->context));
+}
+static void ggml_cuda_qsa_mapped_memset(ggml_backend_buffer_t b, ggml_tensor * t, uint8_t v, size_t o, size_t n) {
+    ggml_cuda_qsa_mapped_sync(b);
+    memset((char *) t->data + o, v, n);
+}
+static void ggml_cuda_qsa_mapped_set(ggml_backend_buffer_t b, ggml_tensor * t, const void * p, size_t o, size_t n) {
+    ggml_cuda_qsa_mapped_sync(b);
+    memcpy((char *) t->data + o, p, n);
+}
+static void ggml_cuda_qsa_mapped_get(ggml_backend_buffer_t b, const ggml_tensor * t, void * p, size_t o, size_t n) {
+    ggml_cuda_qsa_mapped_sync(b);
+    memcpy(p, (const char *) t->data + o, n);
+}
+static bool ggml_cuda_qsa_mapped_copy(ggml_backend_buffer_t b, const ggml_tensor * src, ggml_tensor * dst) {
+    // Let generic copy synchronize a mapped source separately via get_tensor.
+    if (!ggml_backend_buffer_is_host(src->buffer) || ggml_backend_buft_is_qsa_mapped(src->buffer->buft)) return false;
+    ggml_cuda_qsa_mapped_sync(b);
+    memcpy(dst->data, src->data, ggml_nbytes(src));
+    return true;
+}
+static void ggml_cuda_qsa_mapped_clear(ggml_backend_buffer_t b, uint8_t v) {
+    ggml_cuda_qsa_mapped_sync(b);
+    memset(b->context, v, b->size);
+}
+static ggml_backend_buffer_t ggml_cuda_qsa_mapped_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    auto * ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+    ggml_cuda_set_device(ctx->device);
+    void * ptr = nullptr;
+    cudaError_t err = cudaHostAlloc(&ptr, size, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    void * device_ptr = nullptr;
+    err = cudaHostGetDevicePointer(&device_ptr, ptr, 0);
+    if (err != cudaSuccess || device_ptr != ptr) {
+        if (err != cudaSuccess) (void) cudaGetLastError();
+        CUDA_CHECK(cudaFreeHost(ptr));
+        return nullptr;
+    }
+    ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
+    buffer->buft = buft;
+    buffer->iface.free_buffer = ggml_cuda_qsa_mapped_free;
+    buffer->iface.memset_tensor = ggml_cuda_qsa_mapped_memset;
+    buffer->iface.set_tensor = ggml_cuda_qsa_mapped_set;
+    buffer->iface.get_tensor = ggml_cuda_qsa_mapped_get;
+    buffer->iface.cpy_tensor = ggml_cuda_qsa_mapped_copy;
+    buffer->iface.clear = ggml_cuda_qsa_mapped_clear;
+    return buffer;
+}
+
+#else
+static bool ggml_backend_buft_is_qsa_mapped(ggml_backend_buffer_type_t) { return false; }
+#endif
+
 //static bool ggml_backend_buffer_is_cuda_host(ggml_backend_buffer_t buffer) {
 //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 //}
@@ -5742,6 +5815,13 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_backend_buft_is_qsa_mapped(buf->buft) && buf->buft->device == backend->device) {
+        ggml_cuda_qsa_mapped_set(buf, tensor, data, offset, size);
+        return;
+    }
+#endif
+
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     // Async backend calls are valid independently of whichever device the
@@ -5770,6 +5850,13 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_backend_buft_is_qsa_mapped(buf->buft) && buf->buft->device == backend->device) {
+        ggml_cuda_qsa_mapped_get(buf, tensor, data, offset, size);
+        return;
+    }
+#endif
+
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     ggml_cuda_set_device(cuda_ctx->device);
@@ -5795,6 +5882,14 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_backend_buft_is_qsa_mapped(buf->buft) && buf->buft->device == backend->device) {
+        ggml_cuda_qsa_mapped_sync(buf);
+        for (size_t i = 0; i < n_copies; ++i) memcpy((char *) tensor->data + offset + i*stride_tensor, (const char *) data + i*stride_data, size);
+        return;
+    }
+#endif
+
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     ggml_cuda_set_device(cuda_ctx->device);
@@ -5815,6 +5910,14 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_backend_buft_is_qsa_mapped(buf->buft) && buf->buft->device == backend->device) {
+        ggml_cuda_qsa_mapped_sync(buf);
+        for (size_t i = 0; i < n_copies; ++i) memcpy((char *) data + i*stride_data, (const char *) tensor->data + offset + i*stride_tensor, size);
+        return;
+    }
+#endif
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
@@ -18852,12 +18955,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // node's output on the host-visible buffer, which the compute path
                 // handles. Allow that here, mirroring the src-tensor check below.
                 assert(node->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
-                       (integrated && ggml_backend_buft_is_cuda_host(node->buffer->buft)));
+                       (integrated && ggml_backend_buft_is_cuda_host(node->buffer->buft)) ||
+                       (ggml_backend_buft_is_qsa_mapped(node->buffer->buft) && node->buffer->buft->device == ggml_backend_cuda_buffer_type(cuda_ctx->device)->device));
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
-                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
+                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)) ||
+                               (ggml_backend_buft_is_qsa_mapped(node->src[j]->buffer->buft) && node->src[j]->buffer->buft->device == ggml_backend_cuda_buffer_type(cuda_ctx->device)->device));
                     }
                 }
 #else
@@ -20008,6 +20113,35 @@ struct ggml_backend_cuda_device_context {
     bool integrated;
 };
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static ggml_backend_buffer_type_t ggml_backend_cuda_qsa_mapped_buffer_type_v1(ggml_backend_dev_t dev) {
+    if (!dev || ggml_backend_dev_backend_reg(dev) != ggml_backend_cuda_reg()) return nullptr;
+    auto * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+    const int device = dev_ctx->device;
+    static std::mutex mutex;
+    static ggml_backend_buffer_type types[GGML_CUDA_MAX_DEVICES] = {};
+    std::lock_guard<std::mutex> lock(mutex);
+    if (types[device].iface.get_name) return &types[device];
+    ggml_cuda_set_device(device);
+    int mapped = 0, uva = 0;
+    if (cudaDeviceGetAttribute(&mapped, cudaDevAttrCanMapHostMemory, ggml_cuda_get_physical_device(device)) != cudaSuccess ||
+        cudaDeviceGetAttribute(&uva, cudaDevAttrUnifiedAddressing, ggml_cuda_get_physical_device(device)) != cudaSuccess || !mapped || !uva) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    {
+        types[device] = {
+            { ggml_backend_cuda_qsa_mapped_name, ggml_cuda_qsa_mapped_alloc, nullptr,
+              ggml_backend_cpu_buffer_type()->iface.get_alignment, nullptr,
+              ggml_backend_cpu_buffer_type()->iface.get_alloc_size, nullptr,
+              ggml_backend_cpu_buffer_type()->iface.is_host },
+            dev, new ggml_backend_cuda_buffer_type_context{device, "CUDA_QSA_Mapped" + std::to_string(device)}
+        };
+    }
+    return &types[device];
+}
+#endif
+
 static const char * ggml_backend_cuda_device_get_name(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     return ctx->name.c_str();
@@ -20189,6 +20323,12 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
 // TODO: move these functions here
 static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+
+    // Reject mapped archives belonging to another CUDA device.
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (op->src[i] && op->src[i]->buffer && ggml_backend_buft_is_qsa_mapped(op->src[i]->buffer->buft) &&
+            op->src[i]->buffer->buft->device != dev) return false;
+    }
 
     // check if all the sources are allocated on this device
     for (int i = 0; i < GGML_MAX_SRC; i++) {
@@ -20997,7 +21137,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
-    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft));
+    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft)) ||
+           (ggml_backend_buft_is_qsa_mapped(buft) && buft->device == dev);
 }
 
 static int64_t get_op_batch_size(const ggml_tensor * op) {
@@ -21303,6 +21444,11 @@ static int ggml_backend_cuda_exl3_int8_max_m(ggml_backend_dev_t dev, int bits) {
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_cuda_qsa_mapped_buffer_type_v1") == 0) {
+        return (void *) ggml_backend_cuda_qsa_mapped_buffer_type_v1;
+    }
+#endif
     if (strcmp(name, "ggml_backend_cuda_mul_mat_id_sorted_bytes") == 0) {
         return (void *) ggml_backend_cuda_mul_mat_id_sorted_bytes;
     }
