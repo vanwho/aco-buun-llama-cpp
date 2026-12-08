@@ -10,7 +10,11 @@ From a clone of `vanwho/aco-buun-llama-cpp`, run `git remote add upstream https:
 scripts/refresh-buun.sh ../aco-buun-refresh
 ```
 
-A successful merge retains release ancestry. If Git reports conflicts, check the candidate before advancing `main`. Review CUDA routing and Turbo4 kernel changes, the paged storage layout, indexed memory transactions, and server MTP as functional areas. Run the existing pager and MTP tests, the Qwen4 CPU architecture test, and the staged CUDA checks in the [Qwen4 plan](qwen4-aco-plan.md). The helper enables `rerere` during the merge. Run `git config rerere.enabled true` in the candidate worktree before recording conflict resolutions so future refreshes can reuse them. For Buun changes that can be validated independently, cherry-pick with `-x` so a later full merge has traceable provenance. The first proposed full refresh has conflicts in 26 files. The focused Qwen4 port is already on `main`.
+A successful merge retains release ancestry. If Git reports conflicts, check the candidate before advancing `main`. Review CUDA routing and Turbo4 kernel changes, the paged storage layout, indexed memory transactions, and server MTP as functional areas. Run the existing pager and MTP tests, the Qwen4 CPU architecture test, and the staged CUDA checks in the [Qwen4 plan](qwen4-aco-plan.md). The helper enables `rerere` during the merge. Run `git config rerere.enabled true` in the candidate worktree before recording conflict resolutions so future refreshes can reuse them. For Buun changes that can be validated independently, cherry-pick with `-x` so a later full merge has traceable provenance.
+
+The first full refresh resolved 26 files and passed the CPU pager, MTP,
+prompt-cache, Qwen4 and Qwen3.5 MoE tests. The refresh is staged on its own
+branch for CUDA validation. [Buun refresh candidate](https://github.com/vanwho/aco-buun-llama-cpp/tree/codex/buun-refresh-qwen4)
 
 Publish a tested candidate with a fast-forward from the primary checkout. Keep release tags on validated `main` commits.
 
