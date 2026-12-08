@@ -12,6 +12,7 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <vector>
 #include <sstream>
 #include <unordered_set>
@@ -240,6 +241,35 @@ static void test(void) {
         assert(mtp_cparams.n_ctx == 4096);
         assert(!mtp_cparams.vbr_dynamic);
         assert(mtp_cparams.vbr_vram_budget_bytes == 0);
+
+#ifndef _WIN32
+        const char * saved_cap = getenv("LLAMA_MTP_UBATCH");
+        const bool had_cap = saved_cap != nullptr;
+        const std::string original_cap = had_cap ? saved_cap : "";
+        for (const auto & [value, requested, expected] : {
+                std::tuple<const char *, uint32_t, uint32_t>{nullptr, 64, 64},
+                {"32", 64, 32}, {"32", 0, 32}, {"32", 16, 16}, {"0", 64, 64},
+                {"-1", 64, 64}, {"32oops", 64, 64}, {"4294967296", 64, 64} }) {
+            if (value) {
+                assert(setenv("LLAMA_MTP_UBATCH", value, 1) == 0);
+            } else {
+                assert(unsetenv("LLAMA_MTP_UBATCH") == 0);
+            }
+            for (const auto & geometry : {native_implicit, implicit}) {
+                auto draft = llama_context_default_params();
+                draft.n_batch = 128;
+                draft.n_ubatch = requested;
+                common_speculative_mtp_context_params_apply(draft, geometry, nullptr);
+                assert(draft.n_ubatch == expected);
+                assert(draft.n_batch == 128);
+            }
+        }
+        if (had_cap) {
+            assert(setenv("LLAMA_MTP_UBATCH", original_cap.c_str(), 1) == 0);
+        } else {
+            assert(unsetenv("LLAMA_MTP_UBATCH") == 0);
+        }
+#endif
         assert(common_speculative_mtp_cache_types_valid(
             GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0));
         assert(!common_speculative_mtp_cache_types_valid(

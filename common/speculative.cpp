@@ -19,7 +19,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <map>
@@ -6906,6 +6908,19 @@ void common_speculative_mtp_context_params_apply(
     cparams.ctx_type   = LLAMA_CONTEXT_TYPE_MTP;
     cparams.ctx_other  = target;
     cparams.n_rs_seq   = 0;
+
+    // Fit and allocation share this cap. Keep n_batch unchanged so larger
+    // target catch-up batches can be split inside the draft's llama_decode.
+    if (const char * value = std::getenv("LLAMA_MTP_UBATCH")) {
+        uint32_t cap = 0;
+        const char * end = value + std::strlen(value);
+        const auto result = std::from_chars(value, end, cap);
+        if (result.ec != std::errc{} || result.ptr != end) {
+            LOG_WRN("%s: ignoring invalid LLAMA_MTP_UBATCH (expected an unsigned 32-bit integer)\n", __func__);
+        } else if (cap != 0 && (cparams.n_ubatch == 0 || cparams.n_ubatch > cap)) {
+            cparams.n_ubatch = cap;
+        }
+    }
 
     // The target attention pager/VBR controller owns only the target cache. MTP is a separate,
     // full-length GPU reservation and must remain static and ineligible for target eviction.
