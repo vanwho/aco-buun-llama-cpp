@@ -1028,6 +1028,46 @@ static bool vbr_scrub_span_of(
 }
 
 
+ggml_backend_buffer_type_t llama_qsa_mapped_buffer_type(ggml_backend_dev_t dev) {
+    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return nullptr;
+    }
+    auto * reg = ggml_backend_dev_backend_reg(dev);
+    if (reg == nullptr) {
+        return nullptr;
+    }
+    using get_buffer_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+    const auto get_buffer_type = reinterpret_cast<get_buffer_type_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_qsa_mapped_buffer_type_v1"));
+    auto * buft = get_buffer_type == nullptr ? nullptr : get_buffer_type(dev);
+    return buft != nullptr && ggml_backend_buft_is_host(buft) && ggml_backend_buft_get_device(buft) == dev ? buft : nullptr;
+}
+
+llama_kv_cache::llama_kv_cache(
+        const llama_model & model,
+        const llama_hparams & hparams,
+                ggml_type   type_k,
+                ggml_type   type_v,
+                     bool   v_trans,
+                     bool   offload,
+                     bool   unified,
+                 uint32_t   kv_size,
+                 uint32_t   n_seq_max,
+                 uint32_t   n_pad,
+                 uint32_t   n_swa,
+           llama_swa_type   swa_type,
+           llama_memory_t   mem_other,
+    const layer_filter_cb & filter,
+    const  layer_reuse_cb & reuse,
+    const  layer_share_cb & share,
+    const llama_memory_vbr_params & vbr,
+             const char *   name_tag,
+    const struct llama_kv_pager_snapshot * pager_plan,
+                         bool   lazy_cpu_backing) :
+    llama_kv_cache(model, hparams, type_k, type_v, v_trans, offload, unified,
+            kv_size, n_seq_max, n_pad, n_swa, swa_type, mem_other, filter, reuse, share,
+            vbr, name_tag, pager_plan, lazy_cpu_backing, nullptr) {}
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
         const llama_hparams & hparams,
@@ -1705,9 +1745,7 @@ llama_kv_cache::llama_kv_cache(
         }
         if (buf == nullptr && !hparams.no_alloc && mapped_host_buft != nullptr && buft == ggml_backend_cpu_buffer_type()) {
             buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), mapped_host_buft);
-            if (buf != nullptr) {
-                mapped_host_device = ggml_backend_buft_get_device(mapped_host_buft);
-            } else {
+            if (buf == nullptr) {
                 LLAMA_LOG_WARN("%s: CUDA mapped QSA archive allocation failed, using the CPU archive\n", __func__);
             }
         }
@@ -1727,7 +1765,7 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB%s\n", __func__, ggml_backend_buffer_name(buf),
                 ggml_backend_buffer_get_size(buf)/1024.0/1024.0, is_vmm_buf ? " (VA; physical maps on demand)" :
-                mapped_host_device ? " (CUDA mapped pinned host pages)" :
+                ggml_backend_buffer_get_type(buf) == mapped_host_buft ? " (CUDA mapped pinned host pages)" :
                 lazy_cpu_allocated ? " (demand-zero anonymous pages)" : "");
 
         if (!is_vmm_buf) {
@@ -17579,6 +17617,19 @@ uint32_t llama_kv_cache::get_layer_physical_rows(int32_t il) const noexcept {
         return uint32_t(std::min<uint64_t>(rows, UINT32_MAX));
     }
     return physical_kv_size_;
+}
+
+ggml_backend_dev_t llama_kv_cache::get_mapped_host_device() const {
+    for (const auto & [_, buffer] : ctxs_bufs) {
+        auto * buft = ggml_backend_buffer_get_type(buffer.get());
+        if (ggml_backend_buft_is_host(buft)) {
+            auto * dev = ggml_backend_buft_get_device(buft);
+            if (llama_qsa_mapped_buffer_type(dev) == buft) {
+                return dev;
+            }
+        }
+    }
+    return nullptr;
 }
 
 ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
