@@ -7,8 +7,8 @@ directly from the host archive and update raw F16 index keys in place. The
 The startup log shows the actual buffer type for each allocation. When
 mapped memory is unavailable, the profile uses ordinary host backing.
 
-Build the [mapped CUDA branch](https://github.com/vanwho/aco-buun-llama-cpp/tree/codex/qwen4-qsa-mapped-archive)
-with the [SM89 instructions](qwen4-aco-benchmark.md). Use the [IQ3_XXS trunk
+Build this checkout with the [SM89 instructions](qwen4-aco-benchmark.md).
+Use the [IQ3_XXS trunk
 with IQ4_NL embeddings](qwen4-ista-iq4-ple.md) for the measured placement.
 The model has embedded GPU MTP. A draft microbatch limit of 32 reduces its
 compute reserve while the target continues to prefill with a 64-token
@@ -58,6 +58,32 @@ With the same 61,440-token all-hot prompt and 11 CPU expert layers, the
 resident 64K profile processed 554.90 prompt tok/s and generated 16.45 warm
 tok/s. The CPU-staged 1M ACO profile processed 219.57 prompt tok/s and
 generated 18.78 warm tok/s with identical output tokens.
+
+## Full-context recall and boundary
+
+The mapped archive and raw-index profile processed all 1,036,288 input
+tokens from an empty slot in 2,767.80 seconds at 374.41 tok/s. The request
+asked for the code buried at position 891,199 and returned `ORCHID-47`.
+The code-shape grammar supplied neither the label nor its digits. The
+run used 11 CPU expert layers, 65,536 GPU-hot rows, Turbo4 caches and the
+embedded GPU MTP head. Cold-row tracing was off for this timing trial.
+Peak device use during the recall was 15,775 MiB with 218 MiB free.
+
+Four follow-ups each reused over 1,036,000 cached tokens, processed 20
+new input tokens and generated 256 tokens. They reported 2.31, 2.83, 3.16
+and 3.10 tok/s. The last two followed a read of 3,712 MiB of CPU-backed
+weights into the filesystem cache. MTP accepted 133–140 proposals per
+follow-up. Peak sampled GPU use across the follow-ups was 15,797 MiB and
+the server reported zero swap.
+
+The final append reused 1,037,394 cached tokens, processed 11,181 new
+tokens and admitted exactly 1,048,575 input tokens. One more input
+token returned HTTP 400 with `exceed_context_size_error`.
+
+An eight-second CPU profile during the second warm request attributed
+24.45% of sampled on-CPU time to walking the ordered index layout during
+speculative rollback. This run establishes full-length recall and slot
+reuse. The 20 tok/s near-1M engineering target remains open.
 
 ## CUDA regressions
 

@@ -336,3 +336,8 @@ median and p95 inter-token gaps were 0.58 s and 1.99 s. MTP accepted 121 of
 268 proposals. The subsequent append reached 1,048,575 input tokens and
 the server returned HTTP 400 with `exceed_context_size_error` for one
 additional input token.
+
+The [mapped CUDA profile](qwen4-aco-mapped.md) records a second full prefill
+with the smaller IQ3_XXS trunk and IQ4_NL embedding table. That run returned
+the expected code, measured four warm follow-ups and verified the same
+context boundary.
