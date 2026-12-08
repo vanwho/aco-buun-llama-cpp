@@ -10908,7 +10908,7 @@ public:
     llama_io_write_device(uint8_t * p, size_t len, llama_memory_buffers & mbufs) : ptr(p), buf_size(len), mbufs(mbufs)  {
     }
 
-    ~llama_io_write_device() {
+    void finish() {
         llama_memory_buffers mbufs_new;
 
         for (const auto & winfo : winfos) {
@@ -10926,6 +10926,9 @@ public:
             };
 
             mbuf.ctx.reset(ggml_init(params));
+            if (!mbuf.ctx) {
+                throw std::runtime_error("failed to allocate sequence checkpoint tensor metadata");
+            }
 
             mbuf.org.reserve(mbuf.n_tensors);
             mbuf.cpy.reserve(mbuf.n_tensors);
@@ -10940,6 +10943,25 @@ public:
 
             mbuf.org.push_back(ggml_view_1d      (mbuf.ctx.get(), winfo.tensor, n, winfo.offset));
             mbuf.cpy.push_back(ggml_new_tensor_1d(mbuf.ctx.get(), winfo.tensor->type, n));
+        }
+
+        // A mapped archive already occupies pinned host RAM. Keep the
+        // archive's buffer type as the restore key, but store the checkpoint
+        // in ordinary host RAM. Allocate before changing the prior snapshot.
+        for (auto & [buft, mbuf] : mbufs_new) {
+            const auto current = mbufs.find(buft);
+            if (current == mbufs.end() || !current->second.buf || current->second.total_size != mbuf.total_size) {
+                const bool mapped = ggml_backend_buft_is_host(buft) &&
+                    llama_qsa_mapped_buffer_type(ggml_backend_buft_get_device(buft)) == buft;
+                auto * storage = mapped ? ggml_backend_cpu_buffer_type() : buft;
+                mbuf.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf.ctx.get(), storage));
+                if (!mbuf.buf) {
+                    throw std::runtime_error(format("failed to allocate %.3f MiB sequence checkpoint buffer on %s",
+                            mbuf.total_size/1024.0/1024.0, ggml_backend_buft_name(storage)));
+                }
+                LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__,
+                        ggml_backend_buft_name(storage), mbuf.total_size/1024.0/1024.0);
+            }
         }
 
         for (auto & [buft, mbuf] : mbufs_new) {
@@ -10969,12 +10991,8 @@ public:
             }
 
             if (need_alloc) {
-                if (!mbuf_cur.buf || mbuf_cur.total_size != mbuf.total_size) {
+                if (mbuf.buf) {
                     mbuf_cur = std::move(mbuf);
-
-                    mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
-
-                    LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
                 } else {
                     //LLAMA_LOG_INFO("%s: reallocating tensors in '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
 
@@ -11011,7 +11029,7 @@ public:
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        // save the write for later during destruction
+        // Record tensor data for finish(), after metadata has been serialized.
         winfos.push_back({tensor, ptr, size, offset});
     }
 
@@ -11276,18 +11294,15 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
-    std::unique_ptr<llama_io_write_i> io;
-    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
-        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
-    } else {
-        io = std::make_unique<llama_io_write_host>(dst, size);
-    }
-
     try {
-        io->write(&io_magic, sizeof(io_magic));
-        io->write(&seq_id, sizeof(seq_id));
-
-        return state_seq_write_data(*io, seq_id, flags);
+        if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+            llama_io_write_device io(dst, size, mem_storage[seq_id]);
+            const size_t written = state_seq_write_data_stream(io, seq_id, flags);
+            io.finish();
+            return written;
+        }
+        llama_io_write_host io(dst, size);
+        return state_seq_write_data_stream(io, seq_id, flags);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
