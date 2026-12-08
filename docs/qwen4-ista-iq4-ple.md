@@ -38,7 +38,7 @@ The tool is validation-only by default. It requires `--execute` to create the
 new 11.5 GB shard, refuses existing destinations/manifests, streams the
 official tensor with GGUFReader/GGUFWriter, and checks the output tensor SHA256
 against the official tensor before publishing. Use a fresh RAM-backed output
-directory; do not point it at the existing proven directory.
+directory.
 
 ```sh
 python3 scripts/qwen4_ista_replace_ple.py \
@@ -49,9 +49,9 @@ python3 scripts/qwen4_ista_replace_ple.py \
   --output /dev/shm/qwen4-aco-ista-iq4-ple-rebuild/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
 ```
 
-Run once without `--execute` to validate inputs. After scheduling the write,
-create the fresh directory and place the original first shard there by symlink;
-then repeat with `--execute`:
+Run once without `--execute` to validate inputs. Create the fresh directory
+and symlink the original first shard there. Repeat with `--execute` to write
+the second shard.
 
 ```sh
 mkdir -p /dev/shm/qwen4-aco-ista-iq4-ple-rebuild
@@ -65,17 +65,17 @@ ln -s /data/dev/qwen4-aco-ista/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 The local validation used the refresh-candidate server binary
 `/data/dev/qwen4-aco-upstream-refresh-cuda/bin/llama-server` from commit
 `3565e4bd716e8323c8e6ccc05056d7169f057115`. The baseline CPU archive used its
-CPU-staged path; mapped archive work was still under test. Treat the results
-below as that historical profile check, not a stable-release comparison.
+CPU-staged path. The table below describes the runs on that candidate.
 
-This was the launch command used for the proven shard at port 28584; point `-m`
-to the new directory's shard 1 for a scheduled reproduction:
+Build the candidate following the [SM89 instructions](qwen4-aco-benchmark.md).
+Point `-m` to the prepared directory's first shard.
 
 ```sh
-/data/dev/qwen4-aco-upstream-refresh-cuda/bin/llama-server \
+LLAMA_QWEN4_COMPACT_INDEX=1 LLAMA_QWEN4_QSA_HOST_RAW=1 LLAMA_QWEN4_QSA_LAZY_HOST=1 \
+build-aco/bin/llama-server \
   -m /dev/shm/qwen4-aco-ista-iq4-ple/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   -ngl 999 --n-cpu-moe 11 --moe-cache off --no-repack --fit off \
-  -ot 'per_layer_token_embd=CPU' -ot '^token_embd\.weight$=CPU' \
+  -ot 'per_layer_token_embd=CPU,^token_embd\.weight$=CPU' \
   --lazy-mode on -fa on -np 1 -b 1024 -ub 64 --no-context-shift \
   --ctx-checkpoints 0 --cache-ram 0 --no-warmup -c 1048576 \
   --host 127.0.0.1 --port 28584 --metrics \
@@ -94,8 +94,5 @@ tokens at 11.38 tokens/s. This confirms the current experimental hybrid profile
 can retrieve the test fact after cold eviction, but does not establish parity
 with the full-precision PLE source or official Q4_K_M model.
 
-These are historical CPU-staged baseline measurements from the GPU refresh
-candidate build. A later mapped-archive/raw-index branch was reported at about
-640 prefill tokens/s through 60K with ten CPU MoE layers and draft ubatch 32
-(target ubatch 64). Keep that separate from the 519.55-second CPU-staged result
-above; it is a different implementation and measurement run.
+The [mapped CUDA profile](qwen4-aco-mapped.md) records the separately tested
+mapped archive and raw-index settings.

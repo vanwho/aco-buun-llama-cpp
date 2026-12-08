@@ -29,7 +29,6 @@ OFFICIAL_REVISION = "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e"
 SOURCE_OWNER = "ISTA-DASLab"
 SOURCE_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 SOURCE_REVISION = "44ffdcf79f095f919c39039aec829d7591813fe9"
-DEFAULT_INVENTORY = Path("/data/dev/qwen4-aco-models/inventory.json")
 
 
 def digest_file(path: Path) -> str:
@@ -219,6 +218,7 @@ def execute_repack(output: Path, official_tensor: Any, source_split_fields: dict
     fd, temp_name = tempfile.mkstemp(prefix=output.name + ".tmp-", dir=output.parent)
     os.close(fd)
     temp_path = Path(temp_name)
+    temp_manifest = None
     try:
         write_replacement(temp_path, official_tensor, source_split_fields)
         verified = gguf.GGUFReader(str(temp_path))
@@ -227,15 +227,12 @@ def execute_repack(output: Path, official_tensor: Any, source_split_fields: dict
             raise ValueError("written tensor type does not match IQ4_NL reference")
         if list(map(int, output_tensor.shape)) != expected_shape:
             raise ValueError("written tensor shape does not match verified source/reference shape")
-        if digest_array(output_tensor.data) != digest_array(official_tensor.data):
+        tensor_sha = digest_array(output_tensor.data)
+        if tensor_sha != digest_array(official_tensor.data):
             raise ValueError("written PLE tensor bytes differ from pinned official tensor bytes")
         for key in source_split_fields:
             if field(verified, key) != source_split_fields[key][0]:
                 raise ValueError(f"written split metadata differs for {key}")
-        # Hard-link publication is atomic and refuses an output created by a
-        # concurrent process; it never replaces existing input/output paths.
-        os.link(temp_path, output)
-        temp_path.unlink()
         manifest = {
             **provenance,
             "description": "experimental hybrid: ISTA-DASLab trunk with official pinned IQ4_NL PLE tensor",
@@ -244,18 +241,29 @@ def execute_repack(output: Path, official_tensor: Any, source_split_fields: dict
             "replaced_tensor": TENSOR_NAME,
             "tensor_type": "IQ4_NL",
             "tensor_shape": expected_shape,
-            "tensor_sha256": digest_array(output_tensor.data),
+            "tensor_sha256": tensor_sha,
             "output_path": str(output.resolve()),
-            "output_sha256": digest_file(output),
+            "output_sha256": digest_file(temp_path),
         }
-        temp_manifest = manifest_path.with_name(manifest_path.name + f".tmp-{os.getpid()}")
-        temp_manifest.write_text(json.dumps(manifest, indent=2) + "\n")
-        os.link(temp_manifest, manifest_path)
-        temp_manifest.unlink()
+        with tempfile.NamedTemporaryFile(mode="w", prefix=manifest_path.name + ".tmp-",
+                                         dir=output.parent, delete=False) as f:
+            temp_manifest = Path(f.name)
+            json.dump(manifest, f, indent=2)
+            f.write("\n")
+        # Hard links refuse existing destinations. If publication of the
+        # manifest fails, remove the shard this invocation just published.
+        os.link(temp_path, output)
+        try:
+            os.link(temp_manifest, manifest_path)
+        except OSError:
+            if output.exists() and output.samefile(temp_path):
+                output.unlink()
+            raise
         return manifest
     finally:
-        if temp_path.exists():
-            temp_path.unlink()
+        temp_path.unlink(missing_ok=True)
+        if temp_manifest is not None:
+            temp_manifest.unlink(missing_ok=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -265,8 +273,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--official-first", type=Path, required=True, help="pinned ggml-org model shard 1 for metadata")
     p.add_argument("--official-second", type=Path, required=True, help="pinned ggml-org model shard 2 containing IQ4_NL PLE")
     p.add_argument("--output", type=Path, required=True, help="new sibling path ending -00002-of-00002.gguf")
-    p.add_argument("--inventory", type=Path, default=DEFAULT_INVENTORY,
-                   help="pinned artifacts inventory JSON; official SHA is checked on --execute")
+    p.add_argument("--inventory", type=Path,
+                   help="pinned artifacts inventory JSON (default: inventory.json beside the official first shard)")
     p.add_argument("--source-revision", default=SOURCE_REVISION,
                    help="immutable ISTA-DASLab source revision used for the local shard set")
     p.add_argument("--execute", action="store_true", help="write output; without this flag only validate metadata")
@@ -299,14 +307,15 @@ def main() -> int:
     if output.exists() or Path(str(output) + ".manifest.json").exists():
         raise SystemExit(f"refusing to overwrite existing output or manifest: {output}")
 
-    expected_official_sha = official_expected_hash(args.inventory, official_second)
-    expected_official_first_sha = official_expected_hash(args.inventory, official_first)
+    inventory = args.inventory.expanduser() if args.inventory else official_first.with_name("inventory.json")
+    expected_official_sha = official_expected_hash(inventory, official_second)
+    expected_official_first_sha = official_expected_hash(inventory, official_first)
     report["official_expected_shard_sha256"] = expected_official_sha
     report["official_expected_first_shard_sha256"] = expected_official_first_sha
     report["action"] = "write" if args.execute else "validate-only"
     if not args.execute:
         print(json.dumps(report, indent=2))
-        print("Validation only; pass --execute after the maintainer schedules the large write.", file=sys.stderr)
+        print("Use --execute to write the replacement shard.", file=sys.stderr)
         return 0
 
     actual_official_first_sha = digest_file(official_first)
