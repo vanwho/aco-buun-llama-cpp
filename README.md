@@ -23,7 +23,7 @@ after filling 1,026,547 tokens. [Million-token benchmark article](https://github
 
 Qwen4-35B-A3B uses its native sparse selections with a Turbo4 GPU hot ring
 and CPU backing. The 1M logical context profile configures 65,536 hot rows per
-attention layer and runs MTP on the GPU. [RTX 4080 prefill and decode comparison](docs/qwen4-aco-performance.md) · [Qwen4 build and tests](docs/qwen4-aco-benchmark.md)
+attention layer and runs MTP on the GPU. [RTX 4080 prefill and decode comparison](benchmarks/qwen4-35b-a3b/README.md) · [Qwen4 build and tests](docs/qwen4-aco-benchmark.md)
 
 `main` carries ACO releases and `upstream-buun` mirrors Buun. [Refresh and tag guide](docs/aco-upstream-refresh.md)
 

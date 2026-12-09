@@ -17,7 +17,7 @@ gather. Set `LLAMA_QWEN4_QSA_DIRECT_TURBO4=0` to reproduce the gather control
 with mapped backing.
 
 Build this checkout with the [SM89 instructions](qwen4-aco-benchmark.md).
-The [RTX 4080 comparison](qwen4-aco-performance.md) records the release launch
+The [RTX 4080 comparison](../benchmarks/qwen4-35b-a3b/README.md) records the release launch
 profiles, latest-chunk prefill speeds, and decode ranges through 1M.
 
 The compact pool update retains the unchanged prefix after speculative
