@@ -977,9 +977,9 @@ uint32_t kpool_pad(uint32_t n_pool) {
     return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
 }
 
-bool kpool_env_enabled(const char * name) {
+bool kpool_env_enabled(const char * name, bool default_value = false) {
     const char * value = std::getenv(name);
-    return value != nullptr && std::strcmp(value, "1") == 0;
+    return value == nullptr ? default_value : std::strcmp(value, "1") == 0;
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
@@ -1053,7 +1053,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         size_t replaced_tail = 0;
         if (compact_index && s == 0 && stale != POS_CLEAN && stale > sq.pos_min &&
                 !sq.cells.empty() && !sp.empty() && sq.cells.front() == *sp.begin() &&
-                kpool_env_enabled("LLAMA_QWEN4_QSA_KPOOL_TAIL")) {
+                kpool_env_enabled("LLAMA_QWEN4_QSA_KPOOL_TAIL", true)) {
             const auto cut = std::make_pair(stale, uint32_t(0));
             const auto old_tail = std::lower_bound(sq.cells.begin(), sq.cells.end(), cut);
             const auto new_tail = sp.lower_bound(cut);

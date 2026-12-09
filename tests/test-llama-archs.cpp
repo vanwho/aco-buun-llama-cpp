@@ -1268,6 +1268,10 @@ static void test_qwen4_compact_stale_tail_cpu(llama_model * model) {
     const char * prior_compact = std::getenv("LLAMA_QWEN4_COMPACT_INDEX");
     const bool had_compact = prior_compact != nullptr;
     const std::string saved_compact = had_compact ? prior_compact : "";
+    const uint32_t saved_top_k = model->hparams.indexer_top_k;
+    // The regular architecture fixture's budget covers its entire context.
+    // Force sparse selection so the scorer consumes the updated pools.
+    model->hparams.indexer_top_k = 64;
     GGML_ASSERT(setenv("LLAMA_QWEN4_COMPACT_INDEX", "1", 1) == 0);
     llama_context_ptr incremental(llama_init_from_model(model, params));
     llama_context_ptr full(llama_init_from_model(model, params));
@@ -1294,7 +1298,11 @@ static void test_qwen4_compact_stale_tail_cpu(llama_model * model) {
     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     std::vector<float> logits;
     for (auto * ctx : {incremental.get(), full.get()}) {
-        GGML_ASSERT(setenv("LLAMA_QWEN4_QSA_KPOOL_TAIL", ctx == incremental.get() ? "1" : "0", 1) == 0);
+        if (ctx == incremental.get()) {
+            GGML_ASSERT(unsetenv("LLAMA_QWEN4_QSA_KPOOL_TAIL") == 0);
+        } else {
+            GGML_ASSERT(setenv("LLAMA_QWEN4_QSA_KPOOL_TAIL", "0", 1) == 0);
+        }
         auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
         GGML_ASSERT(mem && mem->get_kpool() == 4 && mem->get_kpool_by_order());
         auto * idx = mem->get_mem_idx();
@@ -1329,7 +1337,10 @@ static void test_qwen4_compact_stale_tail_cpu(llama_model * model) {
     } else {
         GGML_ASSERT(unsetenv("LLAMA_QWEN4_QSA_KPOOL_TAIL") == 0);
     }
-    std::puts("Qwen4 compact k-pool stale tail vs. full rebuild: exact logits");
+    incremental.reset();
+    full.reset();
+    model->hparams.indexer_top_k = saved_top_k;
+    std::puts("Qwen4 sparse k-pool suffix reuse vs. full layout rebuild: exact logits");
 }
 #endif
 
