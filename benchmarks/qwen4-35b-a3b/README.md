@@ -15,7 +15,7 @@ ACO 1.1.0 adds support for Qwen4-35B-A3B’s native sparse attention on CUDA. Th
 
 The benchmark used an RTX 4080 with 16 GB of VRAM. The Ryzen 9 7950X3D exposed eight online CPU cores to the benchmark. Each server used six CPU threads for generation and batch work, one sequence, 13 CPU MoE layers, and CPU token embeddings. Models, prompts, and logs were on NVMe. The benchmark scopes used CPU weight 1000 and had swap disabled.
 
-Each mode started in a fresh server with an empty slot and filled the session progressively. The three modes used identical frozen repository-token inputs through 131,072 tokens. Each checkpoint ended with the same reasoning-off Prompt 1, “write a python function that merges two sorted lists into one sorted list, with docstring.” Generated replies were excluded from later inputs. The 61,440-token point plus all 256 output tokens fit within the 65,536-token hot ring.
+Each mode started in a fresh server with an empty slot and filled the session progressively. The three modes used identical frozen repository-token inputs through 131,072 tokens. ACO and CPU KV offload continued through the same checkpoints to 1,048,576 tokens. Each checkpoint ended with the same reasoning-off Prompt 1, “write a python function that merges two sorted lists into one sorted list, with docstring.” Generated replies were excluded from later inputs. The 61,440-token point plus all 256 output tokens fit within the 65,536-token hot ring.
 
 Prefill measures the server’s prompt-processing time for the latest chunk at each checkpoint. The token count includes the four replayed rows on each append. Decode measures seven cached replays after two warmups. Each scored replay generates 256 new output tokens with greedy sampling, seed 42, and EOS ignored. The decode timer covers the 255 token steps after the first token. The ranges include all seven scored samples.
 
@@ -23,9 +23,9 @@ Prefill measures the server’s prompt-processing time for the latest chunk at e
 | --- | --- | --- | ---: |
 | Native GPU KV | Target KV and sparse index on CUDA | Turbo4 | 132,096 |
 | ACO | GPU hot ring and pooled index, CUDA-mapped host archive and raw index | Turbo4 | 1,049,600 |
-| CPU KV offload | Target KV, sparse index, and recurrent state in system RAM | Q4_0 | 132,096 |
+| CPU KV offload | Target KV, sparse index, and recurrent state in system RAM | Q4_0 | 1,049,600 |
 
-All three configurations used Turbo4 draft K/V on CUDA and MTP draft depth two. CPU KV offload kept the same hybrid model-weight placement and GPU draft head. The target cache type is part of the CPU profile.
+All three configurations used Turbo4 draft K/V on CUDA and MTP draft depth two. CPU KV offload kept the same hybrid model-weight placement and GPU draft head. The target cache type is part of the CPU profile. The CPU column comes from a single 1M-capacity run. It replaces the earlier 132,096-position CPU run at every shared checkpoint.
 
 ## Prefill and decode
 
@@ -33,33 +33,33 @@ All three configurations used Turbo4 draft K/V on CUDA and MTP draft depth two. 
 
 | Occupied input tokens | Chunk tokens | Native GPU KV | ACO | CPU KV offload |
 | ---: | ---: | ---: | ---: | ---: |
-| 12,288 | 12,288 | 483.54 | 438.81 | 254.86 |
-| 30,720 | 18,436 | 493.60 | 503.70 | 261.62 |
-| 61,440 | 30,724 | 458.03 | 490.39 | 252.07 |
-| 98,304 | 36,868 | 445.76 | 482.86 | 245.50 |
-| 131,072 | 32,772 | 382.71 | 438.71 | 231.32 |
-| 262,144 | 131,076 | — | 408.15 | — |
-| 524,288 | 262,148 | — | 382.49 | — |
-| 786,432 | 262,148 | — | 369.74 | — |
-| 1,048,576 | 262,148 | — | 352.16 | — |
+| 12,288 | 12,288 | 483.54 | 438.81 | 159.27 |
+| 30,720 | 18,436 | 493.60 | 503.70 | 163.03 |
+| 61,440 | 30,724 | 458.03 | 490.39 | 156.31 |
+| 98,304 | 36,868 | 445.76 | 482.86 | 156.50 |
+| 131,072 | 32,772 | 382.71 | 438.71 | 149.34 |
+| 262,144 | 131,076 | — | 408.15 | 139.67 |
+| 524,288 | 262,148 | — | 382.49 | 117.85 |
+| 786,432 | 262,148 | — | 369.74 | 99.62 |
+| 1,048,576 | 262,148 | — | 352.16 | 88.23 |
 
 ### Decode (tok/s, min / median / max)
 
 | Occupied input tokens | Native GPU KV | ACO | CPU KV offload |
 | ---: | ---: | ---: | ---: |
-| 12,288 | 74.09 / **109.84** / 112.69 | 82.01 / **91.18** / 95.08 | 30.43 / **31.22** / 32.60 |
-| 30,720 | 94.31 / **111.46** / 115.70 | 81.53 / **86.25** / 92.19 | 26.82 / **29.05** / 29.95 |
-| 61,440 | 94.55 / **109.53** / 121.98 | 86.38 / **88.81** / 95.36 | 24.34 / **26.49** / 27.43 |
-| 98,304 | 74.99 / **106.60** / 112.86 | 73.73 / **81.44** / 90.35 | 20.41 / **22.77** / 24.53 |
-| 131,072 | 72.91 / **96.38** / 112.11 | 73.70 / **81.37** / 83.36 | 18.22 / **20.87** / 21.04 |
-| 262,144 | — | 58.52 / **73.71** / 82.60 | — |
-| 524,288 | — | 58.16 / **65.72** / 69.62 | — |
-| 786,432 | — | 51.84 / **62.72** / 64.71 | — |
-| 1,048,576 | — | 49.26 / **55.51** / 57.87 | — |
+| 12,288 | 74.09 / **109.84** / 112.69 | 82.01 / **91.18** / 95.08 | 11.32 / **11.86** / 12.06 |
+| 30,720 | 94.31 / **111.46** / 115.70 | 81.53 / **86.25** / 92.19 | 10.42 / **10.95** / 11.54 |
+| 61,440 | 94.55 / **109.53** / 121.98 | 86.38 / **88.81** / 95.36 | 10.47 / **10.95** / 11.06 |
+| 98,304 | 74.99 / **106.60** / 112.86 | 73.73 / **81.44** / 90.35 | 10.22 / **10.56** / 10.78 |
+| 131,072 | 72.91 / **96.38** / 112.11 | 73.70 / **81.37** / 83.36 | 9.47 / **9.85** / 10.34 |
+| 262,144 | — | 58.52 / **73.71** / 82.60 | 8.18 / **8.25** / 8.43 |
+| 524,288 | — | 58.16 / **65.72** / 69.62 | 6.46 / **6.75** / 6.94 |
+| 786,432 | — | 51.84 / **62.72** / 64.71 | 5.07 / **5.49** / 5.68 |
+| 1,048,576 | — | 49.26 / **55.51** / 57.87 | 4.35 / **4.70** / 5.09 |
 
 Dashes indicate unmeasured points.
 
-At 131,072 tokens, ACO reached 1.90× the latest-chunk prefill speed and 3.90× the median decode speed of CPU KV offload.
+At 131,072 tokens, ACO reached 2.94× the latest-chunk prefill speed and 8.26× the median decode speed of CPU KV offload.
 
 ### Peak memory
 
@@ -67,9 +67,11 @@ At 131,072 tokens, ACO reached 1.90× the latest-chunk prefill speed and 3.90× 
 | --- | ---: | ---: |
 | Native GPU KV | 14,861 | 10.65 |
 | ACO | 15,262 | 17.74 |
-| CPU KV offload | 12,861 | 15.40 |
+| CPU KV offload | 15,395 | 18.66 |
 
 At 1,048,576 occupied input tokens, the final ACO chunk processed 262,148 tokens in 744.41 seconds. Decode took 4.41 / 4.59 / 5.18 seconds across the seven timed replies, and the GPU draft head accepted 1,115 of 1,328 proposals (83.96%). A separate request on the same live slot stopped at EOS after 532 tokens and produced a complete Python `merge_sorted` function with a docstring. The quality request is separate from the timed samples.
+
+At the same 1M depth, CPU KV offload prefilled the final chunk in 2,971.11 seconds at 88.23 tok/s and decoded at 4.70 tok/s median (50.08 / 54.31 / 58.58 seconds min / median / max). GPU MTP accepted 1,089 of 1,384 proposals (78.68%) in the seven timed replies. ACO reached 11.82× the CPU KV median decode speed.
 
 The 12,288-token native GPU control measured 44.12 tok/s median with eight threads and 108.87 tok/s with six, at the same scheduler weight and with idle polling off. Trials with identical output IDs and identical MTP counters showed the same gap. This is a result for this host and workload.
 
@@ -136,9 +138,9 @@ LLAMA_QWEN4_QSA_DIRECT_TURBO4=1 LLAMA_QWEN4_QSA_COMPACT_METADATA=0 \
 
 ```bash
 LLAMA_QWEN4_QSA_COMPACT_METADATA=0 \
-"$server" "${common[@]}" --port 28698 --alias qwen4-p1-cpu-target-kv --metrics \
+"$server" "${common[@]}" --port 28704 --alias qwen4-p1-cpu-target-kv-1m --metrics \
   --no-kv-offload -ctk q4_0 -ctv q4_0 "${draft[@]}" --jinja -lv 3 \
-  -c 132096 --kv-pager off
+  -c 1049600 --kv-pager off
 ```
 
 `LLAMA_QWEN4_QSA_COMPACT_METADATA=0` records the setting for the retained benchmark binary. The release build uses per-batch index metadata by default. Check the effective KV, raw index and MTP placement with a separate `-lv 4` startup. Use `-lv 3` for the timed run.
