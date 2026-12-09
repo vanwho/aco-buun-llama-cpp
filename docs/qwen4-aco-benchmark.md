@@ -4,6 +4,9 @@ This harness records reproducible Qwen4-35B-A3B runs. It does not download the
 roughly 34 GB of weights, start a server, or submit a million-token request
 unless those actions are explicitly requested.
 
+The [RTX 4080 release comparison](qwen4-aco-performance.md) records the measured
+progressive Prompt 1 curves and the three launch profiles.
+
 ## CUDA build for RTX 4080
 
 ```sh

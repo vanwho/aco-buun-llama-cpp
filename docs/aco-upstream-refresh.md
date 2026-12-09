@@ -21,9 +21,8 @@ Publish a tested candidate with a fast-forward from the primary checkout. Keep r
 ```sh
 git switch main
 git merge --ff-only refresh/buun-YYYYMMDD-HHMMSS
-git push origin main
-git tag -a aco-vX.Y.Z -m 'ACO vX.Y.Z'
-git push origin refs/tags/aco-vX.Y.Z
+git tag -a X.Y.Z -m 'ACO X.Y.Z'
+git push --atomic origin main refs/tags/X.Y.Z
 ```
 
 The mirror and release branch give this GitHub repository a Git-based refresh path. GitHub lists it as a standalone repository. `vanwho/buun-llama-cpp` is already registered as the fork in the Buun network. [GitHub fork documentation](https://docs.github.com/en/pull-requests/reference/forks)
