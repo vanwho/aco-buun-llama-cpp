@@ -104,6 +104,12 @@ int32_t pager_selector_trace_target() noexcept {
 
 } // namespace
 
+// The only admitted non-hybrid slab profile is single-sequence selective
+// attention. Observe, pager-off and native QSA caches have no storage plan.
+static bool is_plain_pager(const llama_model & model, const llama_kv_pager_snapshot * plan) {
+    return plan != nullptr && !llm_arch_is_hybrid(model.arch);
+}
+
 static llama_memory_failure_reason pager_failure_reason(
         llama_kv_pager_write_status status) noexcept {
     switch (status) {
@@ -7625,6 +7631,10 @@ bool llama_kv_cache::share_checked_range(
 bool llama_kv_cache::seq_cp_impl(
         llama_seq_id seq_id_src, llama_seq_id seq_id_dst,
         llama_pos p0, llama_pos p1, bool publish_lineage) {
+    if (seq_id_src != seq_id_dst && is_plain_pager(model, pager_plan_)) {
+        LLAMA_LOG_ERROR("%s: selective KV paging supports a single sequence\n", __func__);
+        return false;
+    }
     invalidate_attention_certificate(seq_id_dst);
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -7883,6 +7893,12 @@ void llama_kv_cache::seq_add_impl(
            llama_pos p1,
            llama_pos shift,
                 bool raw_keys) {
+    if (is_plain_pager(model, pager_plan_)) {
+        if (shift != 0) {
+            LLAMA_LOG_ERROR("%s: selective KV paging does not support position shifts\n", __func__);
+        }
+        return;
+    }
     invalidate_attention_certificate(seq_id);
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -7973,6 +7989,12 @@ void llama_kv_cache::seq_add_impl(
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    if (is_plain_pager(model, pager_plan_)) {
+        if (d != 1) {
+            LLAMA_LOG_ERROR("%s: selective KV paging does not support position division\n", __func__);
+        }
+        return;
+    }
     invalidate_attention_certificate(seq_id);
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -8113,13 +8135,35 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
                     pager_->snapshot().geometry.page_tokens);
             pager_ubatch = std::max<uint32_t>(1, pager_ubatch);
         }
+        // split_simple labels each token as a separate sequence set. The
+        // selective graph needs the actual prompt length for phase selection,
+        // routing and page fences, even when the KV store has one stream.
+        const bool plain_pager = is_plain_pager(model, pager_plan_);
+        int64_t next_pos = plain_pager ? int64_t(seq_pos_max(0)) + 1 : 0;
         while (true) {
-            auto ubatch = n_stream == 1
+            auto ubatch = n_stream == 1 && !plain_pager
                 ? balloc.split_simple(pager_ubatch)
                 : balloc.split_equal(pager_ubatch, true, 0);
 
             if (ubatch.n_tokens == 0) {
                 break;
+            }
+
+            if (plain_pager) {
+                // Unified KV accepts sequence IDs beyond n_seq_max. Verify the
+                // whole batch before prepare() can admit any of its rows.
+                bool valid = ubatch.n_seqs_unq == 1 && ubatch.n_seq_tokens == ubatch.n_tokens &&
+                        ubatch.n_pos == 1 && ubatch.pos && ubatch.n_seq_id && ubatch.seq_id;
+                for (uint32_t i = 0; valid && i < ubatch.n_tokens; ++i) {
+                    valid = ubatch.n_seq_id[i] == 1 && ubatch.seq_id[i] && ubatch.seq_id[i][0] == 0 &&
+                            ubatch.pos[i] == next_pos;
+                    ++next_pos;
+                }
+                if (!valid) {
+                    last_failure_reason_ = llama_memory_failure_reason::invalid_frontier;
+                    return std::make_unique<llama_kv_cache_context>(
+                            LLAMA_MEMORY_STATUS_FAILED_PREPARE, last_failure_reason_);
+                }
             }
 
             ubatches.push_back(std::move(ubatch)); // NOLINT
@@ -17409,6 +17453,11 @@ void llama_kv_cache::vbr_cotenancy_accum(uint64_t & decrement, uint32_t & grants
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    // The shift graph addresses dense logical rows, while a bounded pager
+    // can hold part of the prefix exclusively in the host catalog.
+    if (is_plain_pager(model, pager_plan_)) {
+        return false;
+    }
     // VBR VMM v1: build_graph_shift views the FULL kv_size cells — executing it would touch
     // unmapped VA. TODO(S6+): bound the shift views to the mapped watermark instead.
     if (vbr_vmm_active()) {
