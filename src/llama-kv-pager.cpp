@@ -4190,25 +4190,23 @@ bool llama_kv_pager::physical_row(
     return true;
 }
 
+static bool pager_row_layer_valid(
+        const llama_kv_pager_geometry & geometry, uint32_t attention_layer) noexcept {
+    if (attention_layer == UINT32_MAX) return true;
+    const auto & ids = geometry.model_layer_ids;
+    if (ids.empty()) return attention_layer < geometry.attention_layers;
+    // Dense decoders have ordinal == model layer ID. Hybrid decoders may
+    // interleave recurrent layers, so retain the explicit ID check.
+    return (attention_layer < ids.size() && ids[attention_layer] == attention_layer) ||
+            std::find(ids.begin(), ids.end(), attention_layer) != ids.end();
+}
+
 bool llama_kv_pager::physical_row(
         int32_t sequence_id, llama_pos position, uint32_t attention_layer,
         uint32_t & row) const noexcept {
-    // Graph inputs carry model layer IDs, while the pager geometry stores a
-    // compact ordinal for each admitted attention layer.  Do not compare the
-    // model ID with the ordinal count: sparse/non-contiguous layer IDs would
-    // make the last layers fall back to logical rows and let set_rows address
-    // beyond the bounded physical cache.
-    if (attention_layer != UINT32_MAX) {
-        const auto & layer_ids = snapshot_.geometry.model_layer_ids;
-        if (!layer_ids.empty()) {
-            if (std::find(layer_ids.begin(), layer_ids.end(), attention_layer) == layer_ids.end()) {
-                row = UINT32_MAX;
-                return false;
-            }
-        } else if (attention_layer >= snapshot_.geometry.attention_layers) {
-            row = UINT32_MAX;
-            return false;
-        }
+    if (!pager_row_layer_valid(snapshot_.geometry, attention_layer)) {
+        row = UINT32_MAX;
+        return false;
     }
     return physical_row(sequence_id, position, row);
 }
@@ -4242,30 +4240,38 @@ bool llama_kv_pager::physical_row(
         return false;
     }
 
-    const page_state * page = find_page(ticket.sequence_id, ticket.logical_page);
-    if (page == nullptr || page->record.physical_slot != ticket.physical_slot ||
-        page->record.id.sequence_generation != ticket.sequence_generation ||
-        page->record.id.page_generation != ticket.page_generation ||
-        offset >= page->valid_rows.size() || !page->valid_rows[offset]) {
+    // Every layer validates the same ticket for K and V. Resolve its slot
+    // directly, then authenticate both the logical owner and the generation
+    // so a recycled slot cannot authorize a stale write.
+    if (!pager_row_layer_valid(snapshot_.geometry, attention_layer) ||
+        ticket.physical_slot >= slot_pages_.size()) {
+        return false;
+    }
+    const int32_t index = slot_pages_[ticket.physical_slot];
+    if (index < 0 || size_t(index) >= pages_.size()) return false;
+    const auto & page = pages_[size_t(index)];
+    if (!page.present || page.record.physical_slot != ticket.physical_slot ||
+        page.record.id.sequence_id != ticket.sequence_id ||
+        page.record.id.logical_page != ticket.logical_page ||
+        page.record.id.sequence_generation != ticket.sequence_generation ||
+        page.record.id.page_generation != ticket.page_generation ||
+        offset >= page.valid_rows.size() || !page.valid_rows[offset]) {
         return false;
     }
 
     const auto published = residency_.snapshot();
-    const auto it = std::find_if(published.pages().begin(), published.pages().end(),
-            [&](const llama_kv_page_record & record) {
-        return record.id == page->record.id &&
-            record.physical_slot == ticket.physical_slot &&
+    const auto & records = published.pages();
+    const auto matches = [&](const llama_kv_page_record & record) {
+        return record.physical_slot == ticket.physical_slot &&
+            record.id == page.record.id &&
             record.state != llama_kv_page_state::absent &&
             record.state != llama_kv_page_state::invalid &&
             record.valid_length > offset;
-    });
-    if (it == published.pages().end()) {
-        return false;
-    }
-
-    uint32_t mapped = UINT32_MAX;
-    if (!physical_row(ticket.sequence_id, ticket.position, attention_layer, mapped) ||
-        mapped != uint32_t(expected_row)) {
+    };
+    // An unfragmented table follows slot order. After eviction, search
+    // newest first since replacement pages are appended to the snapshot.
+    const bool slot_match = ticket.physical_slot < records.size() && matches(records[ticket.physical_slot]);
+    if (!slot_match && std::none_of(records.rbegin(), records.rend(), matches)) {
         return false;
     }
 
