@@ -24,6 +24,7 @@
 #include "ggml-kv-query-probes.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cctype>
@@ -7354,6 +7355,12 @@ bool llama_kv_cache::seq_rm_impl(
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
+    // The public interval is half-open. The pager also accepts open-ended
+    // rewinds, so never pass it an empty interval as a suffix removal.
+    if (p0 >= p1) {
+        return true;
+    }
+
     const bool commit = mode != seq_rm_mode::dry_run;
     vbr_mutation_op mutation_op(commit ? this : nullptr, vbr_operation_kind::sequence_edit,
             vbr_operation_class::state_api, seq_id, p0, p1);
@@ -7391,29 +7398,47 @@ bool llama_kv_cache::seq_rm_impl(
 
         uint32_t new_head = cells.size();
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            if (!cells.pos_in(i, p0, p1)) {
-                continue;
+        const auto remove_cell = [&](uint32_t i) {
+            changed = true;
+            const llama_pos rm_pos = cells.pos_get(i);
+            const bool became_empty = cells.seq_rm(i, seq_id);
+            if (commit && vbr_ownership_) {
+                vbr_ownership_->remove_cell(stream, seq_id, i, rm_pos);
             }
+            if (commit) {
+                vbr_stamp(mutation_op, generation_event, i, seq_id, rm_pos);
+            }
+            if (!became_empty) {
+                return;
+            }
+            if (i < vbr_stash_rows_) {
+                vbr_stash_dirty_ = true; // a sink cell can now be rewritten by another request
+            }
+            if (new_head == cells.size()) {
+                new_head = i;
+            }
+        };
 
-            if (cells.seq_has(i, seq_id)) {
-                changed = true;
-                const llama_pos rm_pos = cells.pos_get(i);
-                const bool became_empty = cells.seq_rm(i, seq_id);
-                if (commit && vbr_ownership_) {
-                    vbr_ownership_->remove_cell(stream, seq_id, i, rm_pos);
-                }
-                if (commit) {
-                    vbr_stamp(mutation_op, generation_event, i, seq_id, rm_pos);
-                }
-                if (!became_empty) {
-                    continue;
-                }
-                if (i < vbr_stash_rows_) {
-                    vbr_stash_dirty_ = true; // a sink cell can now be rewritten by another request
-                }
-                if (new_head == cells.size()) {
-                    new_head = i;
+        // A speculative rollback usually removes just a few cells. Collect
+        // them before seq_rm erases index entries, including position ties.
+        // Physical order preserves both generation stamps and the free head.
+        std::array<uint32_t, 64> small;
+        size_t count = 0;
+        const auto & positions = cells.seq_pos_get(seq_id);
+        auto it = positions.lower_bound({p0, 0});
+        while (it != positions.end() && it->first < p1 && count < small.size()) {
+            small[count++] = it->second;
+            ++it;
+        }
+        if (it == positions.end() || it->first >= p1) {
+            std::sort(small.begin(), small.begin() + count);
+            for (size_t j = 0; j < count; ++j) {
+                remove_cell(small[j]);
+            }
+        } else {
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id)) {
+                    remove_cell(i);
                 }
             }
         }
