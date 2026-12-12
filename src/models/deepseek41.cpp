@@ -565,6 +565,14 @@ public:
     ggml_tensor * cand_pin = nullptr;
     bool cand_csa = false;
 
+    // If every block fits, picking candidates would only add an all-zero
+    // bias at each consumer. The per-row indexer still ranks the full domain.
+    int64_t candidate_mask_width(int64_t n_comp) const {
+        const int64_t bs = model.hparams.dsv41_cand_block_size;
+        const int64_t n_blk = (n_comp + bs - 1)/bs;
+        return n_blk > model.hparams.dsv41_cand_topk_blocks ? n_blk : 0;
+    }
+
     const llama_model_deepseek41 & model;
     const llama_kv_cache_dsv4_context * mctx;
 
@@ -639,11 +647,12 @@ bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
     if (engram_keep) {
         res &= engram_keep->ne[2] == (int64_t) params.ubatch.n_tokens;
     }
-    if (cand_pin) {
-        const auto & plan = cand_plan(params.ubatch);
-        const int64_t bs = model.hparams.dsv41_cand_block_size;
-        res &= plan.n_kv > 0 && cand_pin->ne[0] == (plan.n_kv + bs - 1)/bs;
-        res &= cand_pin->ne[1]*cand_pin->ne[3] == (int64_t) params.ubatch.n_tokens;
+    if (model.hparams.dsv41_cand_src >= 0) {
+        const int64_t width = candidate_mask_width(cand_plan(params.ubatch).n_kv);
+        res &= (cand_pin ? cand_pin->ne[0] : 0) == width;
+        if (cand_pin) {
+            res &= cand_pin->ne[1]*cand_pin->ne[3] == (int64_t) params.ubatch.n_tokens;
+        }
     }
     return res;
 }
@@ -1008,8 +1017,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             ggml_tensor * kq_mask  = ggml_concat(ctx0, raw_mask, sel_mask, 0);
             cb(kq_mask, "comp_kq_mask", il);
 
-            // at most window + top-k visible columns per query: lets CUDA FA gather only those
-            const int64_t n_kv_max = sparse ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + k_sel : 0;
+            // SWA_FULL can expose more than a window of raw rows in a non-causal media span.
+            const int64_t n_kv_max = sparse && cparams.causal_attn ?
+                std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + k_sel : 0;
             out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
         }
         if (k_rot) {
@@ -1103,9 +1113,9 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
     if (hparams.dsv41_cand_src >= 0) {
         inp41->cand_csa = hparams.dsv4_compress_ratios[hparams.dsv41_cand_src] == 2;
         const auto & ci = inp41->cand_csa ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
-        if (ci.kq_mask) {
-            const int64_t bs = hparams.dsv41_cand_block_size;
-            cand_pin = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, (ci.kq_mask->ne[0] + bs - 1)/bs, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
+        const int64_t width = ci.kq_mask ? inp41->candidate_mask_width(ci.kq_mask->ne[0]) : 0;
+        if (width > 0) {
+            cand_pin = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, width, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
             ggml_set_input(cand_pin);
             ggml_set_name(cand_pin, "cand_pin");
             inp41->cand_pin = cand_pin;
