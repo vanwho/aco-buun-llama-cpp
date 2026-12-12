@@ -92,3 +92,40 @@ and compare rollback against an independent rebuild. Record prefill for
 the latest chunk, decode distributions, acceptance and memory at the same
 occupied depths using the [release protocol](../benchmarks/qwen4-35b-a3b/README.md).
 Measure transfer volume and graph splits separately before attributing gains.
+
+## Extension to other inference servers
+
+The existing dense controller in `src/llama-kv-policy.cpp` uses only the C++
+standard library. Its callers supply page identities, pins and attention
+evidence. The CUDA direct sparse consumer in `fattn-mma-turbo.cuh` reads
+signed hot or archive rows selected by the model. These are two useful
+boundaries that do not require exporting a llama context or a GGML tensor.
+
+6. **Cross-runtime dense policy** — expose the same controller through a
+   standalone CMake target in `aco/` and a versioned C interface. Use one
+   immutable snapshot per call, fixed-width IDs and host-owned buffers.
+   Return ordered targets and victims plus an epoch. Reject malformed or
+   stale inputs before publishing outputs. Keep allocation, page lifetime,
+   batch scheduling, transfers and the commit fence in the runner. Remove
+   repeated linear membership scans and repeated score evaluation in the
+   shared policy without changing ties, quotas, reasons or input order.
+7. **Native sparse addressing** — share a small C and CUDA compatible row
+   reference contract with the live Turbo4 consumer. Provide a host reference
+   for resolving selected rows against a generation-checked snapshot. Keep
+   padding, duplicates and per-query order. A missing required row must fail
+   the operation. Production GPU adapters should form references on the
+   original stream with no host copy of the selection. Check ring wrap,
+   recycled addresses, signed limits, missed rows and rollback in validation.
+8. **Runner adapters** — research vLLM and Basalt separately, map concrete
+   allocation and execution hooks, and identify which existing mechanisms
+   already implement sparse offload. Compare the SGLang decode path. Document
+   proposed adapter stages separately from the code shipped in this fork.
+   First compare decisions on captured metadata. Enable physical replacement
+   only after verifying ownership, cancellation and rollback on each runner.
+
+The [vLLM HiSparse design](https://github.com/vllm-project/vllm/blob/v0.35.0/docs/design/hisparse.md)
+already separates logical host ownership and GPU leases for sparse models.
+[SGLang HiSparse](https://github.com/sgl-project/sglang/blob/main/docs/docs/advanced_features/hisparse_guide.mdx)
+also keeps selected data in GPU buffers with host backing in disaggregated
+decode. Reuse those runtimes' physical cache managers. Applying the dense
+controller to a learned sparse top-k would change the computation.
