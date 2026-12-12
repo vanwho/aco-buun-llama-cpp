@@ -48,6 +48,8 @@ struct llama_kv_policy_trace {
     std::vector<llama_kv_policy_page> pages;
     std::vector<uint64_t> summary_top_k;
     std::vector<uint64_t> exploration;
+    // Validate the nonzero write page and all hints against this snapshot.
+    bool require_known_ids = false;
 };
 
 struct llama_kv_policy_result {

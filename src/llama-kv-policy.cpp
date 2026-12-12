@@ -6,19 +6,22 @@
 
 namespace {
 
-const llama_kv_policy_page * find_page(
-        const llama_kv_policy_trace & trace, uint64_t id) {
-    for (const auto & page : trace.pages) {
-        if (page.id == id) return &page;
-    }
-    return nullptr;
-}
+using page_index = std::unordered_map<uint64_t, size_t>;
 
-bool add_unique(std::vector<uint64_t> & ids, uint64_t id) {
-    if (id == 0) return false;
-    if (std::find(ids.begin(), ids.end(), id) != ids.end()) return true;
-    ids.push_back(id);
-    return true;
+bool build_page_index(const llama_kv_policy_trace & trace, page_index & index) {
+    index.reserve(trace.pages.size());
+    for (size_t i = 0; i < trace.pages.size(); ++i) {
+        const uint64_t id = trace.pages[i].id;
+        if (id == 0 || !index.emplace(id, i).second) return false;
+    }
+    if (!trace.require_known_ids) return true;
+
+    // Check even the tail of a hint list that would exceed the target quota.
+    // A previous target can legitimately contain IDs absent from this epoch.
+    const auto known = [&](uint64_t id) { return index.find(id) != index.end(); };
+    return (trace.write_page == 0 || known(trace.write_page)) &&
+            std::all_of(trace.summary_top_k.begin(), trace.summary_top_k.end(), known) &&
+            std::all_of(trace.exploration.begin(), trace.exploration.end(), known);
 }
 
 bool pinned(const llama_kv_policy_page & page) {
@@ -181,17 +184,15 @@ llama_kv_policy_decision llama_kv_policy_decide(
         // Use the index for lookups only. Trace order still controls pins,
         // fallback selection and evidence records, including for sparse IDs.
         const size_t n_pages = trace.pages.size();
-        std::unordered_map<uint64_t, size_t> index;
-        index.reserve(n_pages);
+        page_index index;
+        if (!build_page_index(trace, index)) {
+            out.status = llama_kv_policy_status::invalid_trace;
+            return out;
+        }
         uint64_t mandatory = 0;
         uint64_t max_ema = 0, max_peak = 0, max_frequency = 0, max_recency = 0;
         uint64_t max_fault = 0, max_dirty = 0, max_age = 0;
-        for (size_t i = 0; i < n_pages; ++i) {
-            const auto & page = trace.pages[i];
-            if (page.id == 0 || !index.emplace(page.id, i).second) {
-                out.status = llama_kv_policy_status::invalid_trace;
-                return out;
-            }
+        for (const auto & page : trace.pages) {
             mandatory += controller_pinned(page) || page.id == trace.write_page;
             max_ema = std::max(max_ema, page.attention_ema_q);
             max_peak = std::max(max_peak, page.recent_peak_q);
@@ -356,17 +357,18 @@ llama_kv_policy_result llama_kv_policy_replay(
             out.status = llama_kv_policy_status::invalid_trace;
             return out;
         }
-        for (size_t i = 0; i < trace.pages.size(); ++i) {
-            if (trace.pages[i].id == 0 ||
-                find_page(trace, trace.pages[i].id) != &trace.pages[i]) {
-                out.status = llama_kv_policy_status::invalid_trace;
-                return out;
-            }
+        page_index index;
+        if (!build_page_index(trace, index)) {
+            out.status = llama_kv_policy_status::invalid_trace;
+            return out;
         }
         out.retrieve.reserve(trace.pages.size());
+        std::vector<uint8_t> included(trace.pages.size());
         auto include = [&](uint64_t id) {
-            const auto * page = find_page(trace, id);
-            return page && add_unique(out.retrieve, id);
+            const auto it = index.find(id);
+            if (it == index.end() || included[it->second]) return;
+            included[it->second] = 1;
+            out.retrieve.push_back(id);
         };
         include(trace.write_page);
         for (const auto & page : trace.pages) {
