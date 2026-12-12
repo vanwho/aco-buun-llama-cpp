@@ -12,6 +12,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-router-job.h"
 #include "llama-memory.h"
 #include "llama-memory-recurrent.h"
 #include "llama-vram-demand.h"
@@ -1542,11 +1543,31 @@ void llama_context::begin_kv_pager_proof_request() noexcept {
     }
 }
 
+// Opt in only decoders that expose the common, unmodified causal GQA graph.
+// The hybrid profile also owns exact waves and its separate MTP contract.
+static bool supports_dense_pager(llm_arch arch, llama_kv_pager_mode mode, const llama_cparams & cparams) {
+    switch (arch) {
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+            return true;
+        case LLM_ARCH_LLAMA:
+        case LLM_ARCH_QWEN3:
+        case LLM_ARCH_QWEN3MOE:
+            return mode == llama_kv_pager_mode::selective &&
+                   cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.ctx_other;
+        default:
+            return false;
+    }
+}
+
 void llama_context::validate_kv_pager_capability(ggml_type type_k, ggml_type type_v) const {
+    if (!kv_pager.enabled() && kv_pager.router != llama_kv_router_mode::qsa) {
+        return;
+    }
+    const auto device = model.devices.size() == 1 && !model.devices[0].is_meta ? model.devices[0].dev : nullptr;
+    const bool cuda = device && std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)), "CUDA") == 0;
     if (kv_pager.router == llama_kv_router_mode::qsa) {
         const uint64_t hot_rows = uint64_t(kv_pager.hot_pages.value) * kv_pager.page_size;
-        const auto * device = model.devices.size() == 1 && !model.devices[0].is_meta ? model.devices[0].dev : nullptr;
-        const bool cuda = device && std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(model.devices[0].dev))) == "CUDA";
         const bool static_turbo4 = type_k == GGML_TYPE_TURBO4_0 && type_v == GGML_TYPE_TURBO4_0 &&
             !cparams.vbr_dynamic && cparams.vbr_vram_budget_bytes == 0 && cparams.vbr_min_bits == 0.0;
         if (kv_pager.mode != llama_kv_pager_mode::selective || model.arch != LLM_ARCH_QWEN4EXP ||
@@ -1566,45 +1587,48 @@ void llama_context::validate_kv_pager_capability(ggml_type type_k, ggml_type typ
         }
         return;
     }
-    if (!kv_pager.enabled()) {
-        return;
-    }
-
+    const auto & hp = model.hparams;
+    const bool paging = kv_pager.mode != llama_kv_pager_mode::observe;
+    // The operator metadata is shared across attention layers. Recurrent
+    // layers have no K/V rows and may reside on a different device.
     uint32_t attention_layers = 0;
-    uint32_t heads = 0;
-    uint32_t key_length = 0;
-    uint32_t value_length = 0;
-    bool geometry = true;
-    for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
-        if (!model.hparams.has_kv(il)) {
+    bool geometry = hp.swa_type == LLAMA_SWA_TYPE_NONE && !hp.is_mla() && !hp.use_alibi &&
+        hp.f_max_alibi_bias == 0.0f && !hp.attn_soft_cap;
+    bool placement = true;
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
+        if (hp.is_recr(il)) {
             continue;
         }
         ++attention_layers;
-        const uint32_t layer_heads = model.hparams.n_head_kv(il);
-        const uint32_t layer_key = model.hparams.n_embd_head_k(il);
-        const uint32_t layer_value = model.hparams.n_embd_head_v(il);
-        if (heads == 0) {
-            heads = layer_heads;
-            key_length = layer_key;
-            value_length = layer_value;
-        } else if (heads != layer_heads || key_length != layer_key || value_length != layer_value) {
-            geometry = false;
+        placement &= model.dev_layer(il) == device;
+        geometry &= hp.has_kv(il) && hp.n_head(il) == hp.n_head() &&
+            hp.n_head_kv(il) == hp.n_head_kv() && hp.n_embd_head_k(il) == hp.n_embd_head_k() &&
+            hp.n_embd_head_v(il) == hp.n_embd_head_v();
+    }
+    if (attention_layers > 0) {
+        geometry &= llama_kv_attention_packed_geometry(
+                hp.n_embd_head_k(), hp.n_embd_head_v(), hp.n_head(), hp.n_head_kv());
+        if (kv_pager.mode == llama_kv_pager_mode::exact) {
+            geometry &= hp.n_embd_head_k() == 256;
+        }
+        if (kv_pager.router == llama_kv_router_mode::probe_rerank &&
+                !llama_kv_router_rerank_geometry_supported(hp.n_embd_head_k(), hp.n_head(), hp.n_head_kv())) {
+            throw std::runtime_error("KV pager probe reranking requires at most 16 query heads per KV head");
         }
     }
 
-    const bool backend = model.devices.size() == 1 && !model.devices[0].is_meta &&
-        model.devices[0].dev != nullptr &&
-        (ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
-         ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_IGPU);
+    const bool backend = paging ? cuda && placement && cparams.flash_attn && cparams.offload_kqv :
+        device && (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                   ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_IGPU);
     const auto capability = llama_kv_pager_evaluate_capability(
         kv_pager,
         backend,
-        model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE,
+        supports_dense_pager(model.arch, kv_pager.mode, cparams),
         cparams.causal_attn,
         type_k == GGML_TYPE_TURBO4_0 && type_v == GGML_TYPE_TURBO4_0,
-        geometry && attention_layers != 0 && heads != 0 && key_length != 0 && value_length != 0,
+        geometry && attention_layers != 0,
         kv_pager.page_size == 256,
-        backend,
+        device != nullptr,
         cparams.n_seq_max == 1,
         true,
         true,
@@ -1843,6 +1867,8 @@ void llama_context::init_kv_pager() {
         attention_cache = hybrid_idx->get_mem_attn();
     } else if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
         attention_cache = hybrid->get_mem_attn();
+    } else {
+        attention_cache = dynamic_cast<llama_kv_cache *>(memory.get());
     }
     llama_kv_pager_geometry geometry;
     geometry.context_tokens = cparams.n_ctx_seq;
@@ -3328,11 +3354,11 @@ llama_kv_attention_execution_decision llama_context::prepare_kv_attention_graph(
         // from this plan, while an unavailable backend still fails closed
         // instead of silently executing dense attention.
         if (gtype != LLM_GRAPH_TYPE_DEFAULT ||
-            (model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_QWEN35MOE) ||
+            !supports_dense_pager(model.arch, kv_pager.mode, cparams) || !cparams.causal_attn || tree_mask.active ||
             !cparams.flash_attn || ubatch.n_seqs_unq != 1 || ubatch.n_tokens == 0 ||
             ubatch.pos == nullptr || ubatch.n_seq_id == nullptr || ubatch.seq_id == nullptr) {
             return refuse_exact(llama_kv_attention_execution_status::not_configured,
-                    "exact page-wave graph requires one Qwen sequence");
+                    "exact page-wave graph requires one supported causal sequence");
         }
 
         const llama_seq_id sequence_id = ubatch.seq_id[0][0];
@@ -3499,7 +3525,8 @@ llama_kv_attention_execution_decision llama_context::prepare_kv_attention_graph(
                 scratch.bytes_per_row = (size_t(model.hparams.n_embd_head_k()) +
                         size_t(model.hparams.n_embd_head_v())) *
                         size_t(model.hparams.n_head_kv()) * sizeof(float);
-                const auto layer_device = model.dev_layer(0);
+                const auto & layer_ids = pager.snapshot().geometry.model_layer_ids;
+                const auto layer_device = layer_ids.empty() ? nullptr : model.dev_layer(layer_ids.front());
                 const auto layer_reg = layer_device
                     ? ggml_backend_dev_backend_reg(layer_device) : nullptr;
                 const bool cuda_backend = layer_reg != nullptr &&
@@ -3507,13 +3534,7 @@ llama_kv_attention_execution_decision llama_context::prepare_kv_attention_graph(
                 const bool scheduler_cuda = layer_device != nullptr &&
                     backend_for_device(layer_device) != nullptr;
                 const bool direct_capable = cuda_backend && scheduler_cuda &&
-                    metadata.causal() && metadata.type_k() == GGML_TYPE_TURBO4_0 &&
-                    metadata.type_v() == GGML_TYPE_TURBO4_0 &&
-                    metadata.head_dim_k() == 256 && metadata.head_dim_v() == 256 &&
-                    metadata.n_query_tokens() >= 1 &&
-                    metadata.n_batch() == 1 &&
-                    metadata.n_head_kv() != 0 &&
-                    metadata.n_head_q() % metadata.n_head_kv() == 0 &&
+                    llama_kv_attention_direct_shape(metadata) &&
                     pager.residency_storage_tensor() != nullptr &&
                     pager.residency_bytes_per_slot() != 0 &&
                     model.hparams.f_max_alibi_bias == 0.0f &&
@@ -3609,12 +3630,12 @@ llama_kv_attention_execution_decision llama_context::prepare_kv_attention_graph(
     // residency contract. The packed Turbo4 bridge remains available through
     // its explicit process-scoped diagnostic override.
     if (gtype != LLM_GRAPH_TYPE_DEFAULT ||
-        (model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_QWEN35MOE) ||
+        !supports_dense_pager(model.arch, kv_pager.mode, cparams) || !cparams.causal_attn || tree_mask.active ||
         !cparams.flash_attn || ubatch.n_seqs_unq != 1 || ubatch.n_tokens == 0 ||
         ubatch.n_tokens != ubatch.n_seq_tokens || ubatch.n_pos == 0 ||
         ubatch.pos == nullptr || ubatch.n_seq_id == nullptr || ubatch.seq_id == nullptr ||
         ubatch.n_seq_id[0] != 1) {
-        return refuse("unsupported Qwen selected-attention shape");
+        return refuse("unsupported selected-attention shape");
     }
 
     const llama_kv_cache_context * attention =
@@ -3876,20 +3897,16 @@ llama_kv_attention_execution_decision llama_context::prepare_kv_attention_graph(
     scratch.bytes_per_row = (size_t(model.hparams.n_embd_head_k()) +
             size_t(model.hparams.n_embd_head_v())) * size_t(model.hparams.n_head_kv()) *
             sizeof(float);
-    const auto layer_device = model.dev_layer(0);
+    const auto & layer_ids = pager.snapshot().geometry.model_layer_ids;
+    const auto layer_device = layer_ids.empty() ? nullptr : model.dev_layer(layer_ids.front());
     const auto layer_reg = layer_device
         ? ggml_backend_dev_backend_reg(layer_device) : nullptr;
     const bool cuda_backend = layer_reg != nullptr &&
         std::strcmp(ggml_backend_reg_name(layer_reg), "CUDA") == 0;
     const bool scheduler_cuda = layer_device != nullptr &&
         backend_for_device(layer_device) != nullptr;
-    const bool turbo_fa_shape = metadata.causal() && metadata.type_k() == GGML_TYPE_TURBO4_0 &&
-        metadata.type_v() == GGML_TYPE_TURBO4_0 && metadata.head_dim_k() == 256 &&
-        metadata.head_dim_v() == 256 && metadata.n_query_tokens() >= 1 &&
-        metadata.n_batch() == 1 && metadata.n_head_q() != 0 &&
-        metadata.n_head_kv() != 0 &&
-        metadata.n_head_q() % metadata.n_head_kv() == 0;
-    const bool direct_shape = turbo_fa_shape;
+    const bool turbo_fa_shape = llama_kv_attention_packed_shape(metadata);
+    const bool direct_shape = llama_kv_attention_direct_shape(metadata);
     std::string direct_reason;
     if (!cuda_backend) {
         direct_reason = "selected direct requires a CUDA layer backend";
@@ -3899,8 +3916,8 @@ llama_kv_attention_execution_decision llama_context::prepare_kv_attention_graph(
                phase != llama_kv_attention_execution_phase::decode &&
                phase != llama_kv_attention_execution_phase::mtp_verify) {
         direct_reason = "selected direct does not support this execution phase";
-    } else if (!turbo_fa_shape) {
-        direct_reason = "selected direct rejects the Turbo4 Qwen geometry";
+    } else if (!direct_shape) {
+        direct_reason = "selected direct requires width-256 causal Turbo4 attention";
     } else if (pager.residency_storage_tensor() == nullptr ||
                pager.residency_bytes_per_slot() == 0) {
         direct_reason = "selected direct has no persistent residency storage";
@@ -3974,8 +3991,8 @@ llama_kv_attention_execution_decision llama_context::prepare_kv_attention_graph(
             // consume them in order, so graph allocation reuses this maximum
             // live K/V extent across layers instead of retaining one owner
             // per layer.
-                scratch.packed_bytes = packed_row_capacity * (k_row + v_row);
-            }
+            scratch.packed_bytes = packed_row_capacity * (k_row + v_row);
+        }
     }
     const auto planned = kv_attention_execution.planned_route(metadata, phase,
             direct_capable, dense_capable, packed_capable);
@@ -10106,13 +10123,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         // aliases, descriptors and batched pack nodes. Their arena cost is
         // bounded per attention layer, independent of sparse/fragmented page
         // membership. Draft-only contexts keep their original capacity.
-        uint32_t attention_layers = 0;
-        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
-            if (model.hparams.has_kv(il)) ++attention_layers;
-        }
         uint32_t capacity = res;
         if (!llama_kv_attention_graph_capacity(res,
-                kv_pager_plan_.physical_page_count, attention_layers, capacity)) {
+                kv_pager_plan_.physical_page_count, kv_pager_plan_.geometry.attention_layers, capacity)) {
             throw std::overflow_error("selected attention graph metadata capacity overflows");
         }
         res = capacity;

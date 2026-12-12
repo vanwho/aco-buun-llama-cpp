@@ -559,6 +559,8 @@ llama_kv_router_execution_status llama_kv_router_job::execute_query(
             failure_layer = plan.model_layer;
             failure_phase = "plan_validation";
             if (!llama_kv_router_layer_plan_metadata_valid(plan) ||
+                    !llama_kv_router_rerank_geometry_supported(
+                        plan.key_dimension, plan.query_heads, plan.kv_heads) ||
                     plan.identity.sequence_id != identity.sequence_id ||
                     plan.identity.session_generation != identity.session_generation ||
                     plan.identity.turn_id != identity.turn_id ||
@@ -567,10 +569,13 @@ llama_kv_router_execution_status llama_kv_router_job::execute_query(
                     plan.identity.table_epoch != identity.table_epoch ||
                     plan.identity.content_generation != identity.content_generation ||
                     plan.probes == nullptr || plan.validity == nullptr ||
+                    plan.probes->type != GGML_TYPE_F32 || plan.probes->ne[3] != 1 ||
+                    plan.validity->type != GGML_TYPE_I64 || plan.validity->ne[0] != 9 ||
                     plan.resident_keys == nullptr || plan.probes->ne[0] != plan.key_dimension ||
                     plan.probes->ne[1] != plan.query_heads || plan.probes->ne[2] != 4 ||
                     plan.resident_keys->ne[0] != int64_t(plan.key_dimension) * plan.kv_heads ||
                     plan.resident_keys->type != GGML_TYPE_TURBO4_0 ||
+                    plan.resident_keys->ne[1] <= 0 || plan.resident_keys->ne[2] <= 0 ||
                     slot_bytes_ / ggml_row_size(GGML_TYPE_TURBO4_0,
                         plan.resident_keys->ne[0]) == 0 ||
                     device_slots_[0]->type != GGML_TYPE_TURBO4_0) {

@@ -12,6 +12,17 @@
 
 struct llama_kv_attention_execution_metrics;
 
+// Contiguous and encoded-packed Turbo4 use ordinary Flash Attention.
+// The direct paged kernel has a narrower set of supported shapes.
+inline bool llama_kv_attention_packed_geometry(
+        uint32_t dk, uint32_t dv, uint32_t heads_q, uint32_t heads_kv) noexcept {
+    return (dk == 128 || dk == 256) && dk == dv &&
+           heads_q > 0 && heads_kv > 0 && heads_q % heads_kv == 0;
+}
+
+bool llama_kv_attention_packed_shape(const llama_kv_attention_operator_metadata & metadata) noexcept;
+bool llama_kv_attention_direct_shape(const llama_kv_attention_operator_metadata & metadata) noexcept;
+
 // A graph arena holds tensor objects as well as executable nodes. Batched
 // encoded packing adds a bounded number per attention layer, independent of
 // selected page count and logical context L.

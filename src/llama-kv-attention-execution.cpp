@@ -13,6 +13,17 @@
 #include <sstream>
 #include <type_traits>
 
+bool llama_kv_attention_packed_shape(const llama_kv_attention_operator_metadata & metadata) noexcept {
+    return metadata.causal() && metadata.type_k() == GGML_TYPE_TURBO4_0 &&
+           metadata.type_v() == GGML_TYPE_TURBO4_0 && metadata.n_query_tokens() >= 1 &&
+           metadata.n_batch() == 1 && llama_kv_attention_packed_geometry(
+                   metadata.head_dim_k(), metadata.head_dim_v(), metadata.n_head_q(), metadata.n_head_kv());
+}
+
+bool llama_kv_attention_direct_shape(const llama_kv_attention_operator_metadata & metadata) noexcept {
+    return metadata.head_dim_k() == 256 && llama_kv_attention_packed_shape(metadata);
+}
+
 namespace {
 
 template<typename T>
@@ -27,21 +38,12 @@ void saturating_add_u64(uint64_t & target, uint64_t value) noexcept {
     target = saturating_add(target, value);
 }
 
-bool direct_shape(const llama_kv_attention_operator_metadata & metadata) noexcept {
-    return metadata.causal() && metadata.type_k() == GGML_TYPE_TURBO4_0 &&
-           metadata.type_v() == GGML_TYPE_TURBO4_0 && metadata.head_dim_k() == 256 &&
-           metadata.head_dim_v() == 256 && metadata.n_query_tokens() >= 1 &&
-           metadata.n_batch() == 1 && metadata.n_head_q() != 0 &&
-           metadata.n_head_kv() != 0 &&
-           metadata.n_head_q() % metadata.n_head_kv() == 0;
-}
-
 bool production_direct_shape(
         const llama_kv_attention_operator_metadata & metadata,
         llama_kv_attention_execution_phase phase) noexcept {
     // The CUDA primitive chooses a shape-sized query tile and splits larger
     // submissions in its launch grid. Do not impose a smaller policy cap here.
-    return direct_shape(metadata) &&
+    return llama_kv_attention_direct_shape(metadata) &&
         (phase == llama_kv_attention_execution_phase::decode ||
          phase == llama_kv_attention_execution_phase::prefill ||
          phase == llama_kv_attention_execution_phase::mtp_verify);
@@ -1045,7 +1047,7 @@ llama_kv_attention_execution_route llama_kv_attention_execution::planned_route(
     if (mode_ == llama_kv_attention_execution_mode::exact) {
         return (phase == llama_kv_attention_execution_phase::decode ||
                 phase == llama_kv_attention_execution_phase::mtp_verify) &&
-               direct_capable && direct_shape(metadata)
+               direct_capable && llama_kv_attention_direct_shape(metadata)
             ? llama_kv_attention_execution_route::exact_direct
             : llama_kv_attention_execution_route::exact_reference;
     }

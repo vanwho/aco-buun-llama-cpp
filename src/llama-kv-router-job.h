@@ -9,6 +9,15 @@
 #include <memory>
 #include <vector>
 
+// ggml_kv_page_rerank has 64 channels per KV head. The router captures
+// four probes per query head, including when some of those probes are masked.
+inline bool llama_kv_router_rerank_geometry_supported(
+        uint32_t key_dimension, uint32_t query_heads, uint32_t kv_heads) noexcept {
+    return key_dimension > 0 && key_dimension <= 256 && key_dimension % 32 == 0 &&
+           query_heads > 0 && kv_heads > 0 && query_heads % kv_heads == 0 &&
+           query_heads / kv_heads <= 64 / 4;
+}
+
 struct llama_kv_router_query_identity {
     int32_t sequence_id = -1;
     uint64_t session_generation = 0;
