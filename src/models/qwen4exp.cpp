@@ -1113,6 +1113,7 @@ public:
         res &= n_new             == mctx->get_n_kpool_new();
         res &= hot_rows          == mctx->get_qsa_hot_rows();
         res &= all_hot           == mctx->qsa_all_hot();
+        res &= (hot_rows && !hot_map) == mctx->qsa_identity_hot();
         res &= omit_gather_mask  == rank_mask_sufficient(params.hparams, params.cparams, params.tree_mask);
 
         return res;
@@ -1185,9 +1186,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     }
     if (inp->hot_rows != 0) {
         inp->hot_write_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
-        inp->hot_map = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, inp->n_kv);
         ggml_set_input(inp->hot_write_idxs);
-        ggml_set_input(inp->hot_map);
+        if (!mctx_hyb->qsa_identity_hot()) {
+            inp->hot_map = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, inp->n_kv);
+            ggml_set_input(inp->hot_map);
+        }
     }
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
@@ -1477,6 +1480,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     return cur;
 }
 
+// The identity prefix needs only the live bit. Map dead selections to -1
+// for both encoded row consumers, without a cell-to-slot table.
+static ggml_tensor * qsa_identity_refs(ggml_context * ctx, ggml_tensor * rows, ggml_tensor * live) {
+    auto * one_based = ggml_scale_bias(ctx, ggml_cast(ctx, rows, GGML_TYPE_F32), 1.0f, 1.0f);
+    auto * refs = ggml_scale_bias(ctx, ggml_mul(ctx, one_based, live), 1.0f, -1.0f);
+    return ggml_cast(ctx, refs, GGML_TYPE_I32);
+}
+
 // Directly consume the selector's query-major physical rows. The mapped archive
 // and the hot ring are distinct allocations; refs identify exactly one bank.
 // Single-stream causal graphs only, with up to 64 queries. Set the environment
@@ -1511,15 +1522,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_direct_turbo4(
 
     const int64_t width = sel.rows->ne[0];
     const int64_t n_q = sel.rows->ne[1];
-    auto * slots = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, inp_kpool->hot_map,
-            ggml_reshape_1d(ctx0, sel.rows, width*n_q)), width, n_q);
-    auto * hot_live = ggml_mul(ctx0, ggml_clamp(ctx0, slots, 0.0f, 1.0f), sel.live);
-    auto * cold_live = ggml_sub(ctx0, sel.live, hot_live);
-    auto * logical = ggml_cast(ctx0, sel.rows, GGML_TYPE_F32);
-    // slots is one-based. The shared consumer expects hot=slot-1, cold=-(row+2), dead=-1.
-    auto * hot_refs = ggml_mul(ctx0, slots, hot_live);
-    auto * cold_refs = ggml_mul(ctx0, ggml_scale_bias(ctx0, logical, -1.0f, -1.0f), cold_live);
-    auto * refs = ggml_cast(ctx0, ggml_scale_bias(ctx0, ggml_add(ctx0, hot_refs, cold_refs), 1.0f, -1.0f), GGML_TYPE_I32);
+    ggml_tensor * refs;
+    if (!inp_kpool->hot_map) {
+        refs = qsa_identity_refs(ctx0, sel.rows, sel.live);
+    } else {
+        auto * logical = ggml_cast(ctx0, sel.rows, GGML_TYPE_F32);
+        auto * slots = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, inp_kpool->hot_map,
+                ggml_reshape_1d(ctx0, sel.rows, width*n_q)), width, n_q);
+        auto * hot_live = ggml_mul(ctx0, ggml_clamp(ctx0, slots, 0.0f, 1.0f), sel.live);
+        auto * cold_live = ggml_sub(ctx0, sel.live, hot_live);
+        auto * hot_refs = ggml_mul(ctx0, slots, hot_live);
+        auto * cold_refs = ggml_mul(ctx0, ggml_scale_bias(ctx0, logical, -1.0f, -1.0f), cold_live);
+        auto * addresses = ggml_add(ctx0, hot_refs, cold_refs);
+        refs = ggml_cast(ctx0, ggml_scale_bias(ctx0, addresses, 1.0f, -1.0f), GGML_TYPE_I32);
+    }
     cb(refs, "qsa_direct_row_refs", il);
 
     // Cache rows are [head_dim, kv_head, row]; the shared operation addresses
@@ -1574,7 +1590,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
     ggml_tensor * hot_ids = nullptr;
     ggml_tensor * hot_live = nullptr;
     ggml_tensor * archive_live = sel.live;
-    if (inp_kpool->hot_rows) {
+    if (inp_kpool->hot_rows && !inp_kpool->hot_map) {
+        GGML_ASSERT(encoded && n_stream == 1 && inp_kpool->all_hot);
+        hot_ids = ggml_reshape_1d(ctx0, qsa_identity_refs(ctx0, sel.rows, sel.live), width*n_q);
+        hot_live = sel.live;
+    } else if (inp_kpool->hot_rows) {
         GGML_ASSERT(encoded && n_stream == 1);
         auto * hot_slots = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, inp_kpool->hot_map, idx_stream), width, n_q);
         hot_live = ggml_mul(ctx0, ggml_clamp(ctx0, hot_slots, 0.0f, 1.0f), sel.live);

@@ -252,6 +252,7 @@ void llama_memory_hybrid_idx::init_compact_index(
 void llama_memory_hybrid_idx::qsa_invalidate_hot() {
     std::fill(qsa_hot_slots.begin(), qsa_hot_slots.end(), qsa_hot_cell{});
     qsa_ring_complete = false;
+    qsa_ring_identity = false;
 }
 
 void llama_memory_hybrid_idx::index_state_restored() {
@@ -685,6 +686,10 @@ void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_p
 
     mutation_scope mutation(this, vbr_operation_kind::sequence_edit,
             vbr_operation_class::state_api, seq_id, p0, p1, mem_idx.get());
+    // The archive follows the shift, but the hot copy does not.
+    if (qsa_host_backing()) {
+        qsa_invalidate_hot();
+    }
     get_mem_attn()->seq_add(seq_id, p0, p1, shift);
     get_mem_recr()->seq_add(seq_id, p0, p1, shift);
 
@@ -1198,14 +1203,31 @@ bool llama_memory_hybrid_idx_context::apply() {
     if (!sinfos_qsa_hot.empty() && mem->get_mem_attn()->seq_pos_max(0) < 0) {
         mem->qsa_invalidate_hot();
         mem->qsa_ring_complete = true;
+        mem->qsa_ring_identity = true;
     }
     bool res = apply_atomic(ctx_idx.get(), mem != nullptr ? mem->get_mem_idx() : nullptr);
     qsa_hot_write_pending = res && !sinfos_qsa_hot.empty();
     qsa_all_hot_ = qsa_hot_write_pending && mem->qsa_ring_complete &&
         mem->get_mem_attn()->seq_pos_max(0) < llama_pos(get_qsa_hot_rows());
+    // Prove the cell-to-slot identity incrementally. A fragmented allocation,
+    // ring wrap or restore falls back to the explicit map until the next reset.
+    qsa_identity_hot_ = qsa_all_hot_ && mem->qsa_ring_identity;
+    if (qsa_identity_hot_) {
+        const auto & batch = get_ubatch();
+        const auto & cells = sinfos_qsa_hot.at(i_cur).idxs.at(0);
+        for (uint32_t i = 0; i < batch.n_tokens; ++i) {
+            if (cells[i] != uint32_t(batch.pos[i])) {
+                qsa_identity_hot_ = false;
+                break;
+            }
+        }
+    }
 
     if (is_update) {
         // a K-shift, defrag or stream copy moves indexer keys between cells
+        if (mem->qsa_host_backing()) {
+            mem->qsa_invalidate_hot();
+        }
         mem->mem_idx_stale_set(-1, 0);
     }
 
@@ -1228,6 +1250,7 @@ void llama_memory_hybrid_idx_context::finish(bool graph_succeeded) {
     }
     qsa_hot_write_pending = false;
     mem->qsa_ring_complete = graph_succeeded && qsa_all_hot_;
+    mem->qsa_ring_identity = graph_succeeded && qsa_identity_hot_;
     const auto & batch = get_ubatch();
     const auto & cells = sinfos_qsa_hot.at(i_cur).idxs.at(0);
     for (uint32_t i = 0; i < batch.n_tokens; ++i) {
@@ -1248,10 +1271,16 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_memory_hybrid_idx_context::get_qsa
 void llama_memory_hybrid_idx_context::set_input_qsa_hot(ggml_tensor * write_idxs, ggml_tensor * hot_map) const {
     const auto & batch = get_ubatch();
     const auto & current = sinfos_qsa_hot.at(i_cur).idxs.at(0);
-    const auto & occupied = mem->get_mem_attn()->get_cells(0);
     const uint32_t rows = get_qsa_hot_rows();
-    GGML_ASSERT(ggml_backend_buffer_is_host(write_idxs->buffer) && ggml_backend_buffer_is_host(hot_map->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(write_idxs->buffer));
     auto * writes = static_cast<int64_t *>(write_idxs->data);
+    if (!hot_map) {
+        GGML_ASSERT(qsa_identity_hot_);
+        std::copy_n(batch.pos, batch.n_tokens, writes);
+        return;
+    }
+    GGML_ASSERT(ggml_backend_buffer_is_host(hot_map->buffer));
+    const auto & occupied = mem->get_mem_attn()->get_cells(0);
     auto * map = static_cast<float *>(hot_map->data);
     std::fill_n(map, hot_map->ne[1], 0.0f);
     for (uint32_t slot = 0; slot < rows; ++slot) {
