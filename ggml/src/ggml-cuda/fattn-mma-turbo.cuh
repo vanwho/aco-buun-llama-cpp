@@ -2,6 +2,7 @@
 
 #include "turbo-tcq-alpha.cuh"
 #include "fattn-paged-turbo4.cuh"
+#include "aco-row.h"
 
 // fattn-mma-f16.cuh must be included before this header (provides flash_attn_ext_f16,
 // launch_fattn, fattn_kernel_t, and the MMA helper functions).
@@ -75,9 +76,7 @@ struct ggml_cuda_fattn_mma_paged_turbo4_policy {
         }
         const auto * refs = reinterpret_cast<const int32_t *>(
             reinterpret_cast<const char *>(row_refs.refs_device) + size_t(query) * row_refs.query_stride_bytes);
-        const int32_t ref = refs[index];
-        return (ref >= 0 ? uint32_t(ref) < row_refs.hot_rows :
-                ref < -1 && uint32_t(-(ref + 2)) < row_refs.cold_rows) ? ref : -1;
+        return aco_checked_ref(refs[index], row_refs.hot_rows, row_refs.cold_rows);
     }
 
     __device__ __forceinline__ bool find_row(
@@ -213,7 +212,7 @@ struct ggml_cuda_fattn_mma_paged_turbo4_policy {
             const int32_t ref = selected_ref(query_begin, index);
             if (ref == -1) return nullptr;
             if (ref >= 0) return data + size_t(kv_head) * head_stride + size_t(ref) * row_stride;
-            const size_t cold_row = size_t(-(ref + 2));
+            const size_t cold_row = aco_cold_index(ref);
             const auto * cold = key ? row_refs.cold_k : row_refs.cold_v;
             const size_t cold_row_stride = key ? row_refs.cold_k_row_stride_bytes : row_refs.cold_v_row_stride_bytes;
             const size_t cold_head_stride = key ? row_refs.cold_k_head_stride_bytes : row_refs.cold_v_head_stride_bytes;
