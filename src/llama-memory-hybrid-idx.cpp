@@ -950,6 +950,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     // One sequence has disjoint pools in cache order. The pool ordinal is
     // already canonical, so only the sorted set of changed pool IDs is needed.
     bool single_sequence = false;
+    bool causal_by_rank = false;
     std::vector<uint32_t> new_pools;
 
     uint32_t canonical_pool(uint32_t pool) const {
@@ -1372,6 +1373,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     st.n_new       = 0;
     st.single_sequence = mem->get_kpool_by_order() && ubatch.n_seqs_unq == 1 &&
             lay.seqs[ubatch.seq_id[0][0]].pools.size() == lay.n_pool_real;
+    st.causal_by_rank = st.single_sequence && uses_compact_index() && idx->get_n_stream() == 1;
     st.new_pools.clear();
     if (!st.single_sequence) {
         if (++st.generation == 0) {
@@ -1485,6 +1487,13 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
             if (by_order) {
                 const int64_t r = kpool_rank(sq.cells, p, sinfo->idxs[i / n_tps][i % n_tps]);
                 GGML_ASSERT(r >= 0);
+                // Order-based selection ends at this exact rank. An equal
+                // temporal neighbor can require the M-RoPE spatial mask.
+                if (st.causal_by_rank && (ubatch.n_seq_id[i] != 1 ||
+                        (r > 0 && sq.cells[r - 1].first == p) ||
+                        (size_t(r + 1) < sq.cells.size() && sq.cells[r + 1].first == p))) {
+                    st.causal_by_rank = false;
+                }
                 if ((size_t) r / kpool < sq.pools.size()) {
                     mark(s, (size_t) r / kpool);
                 }
@@ -1544,6 +1553,10 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new(uint32_t reserve_token
 
 bool llama_memory_hybrid_idx_context::get_kpool_partial_share() const {
     return kpool_cur().partial_share;
+}
+
+bool llama_memory_hybrid_idx_context::kpool_causal_by_rank() const {
+    return kpool_st && i_kpool == i_cur && i_cur < sinfos_kpool.size() && kpool_st->causal_by_rank;
 }
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
