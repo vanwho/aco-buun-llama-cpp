@@ -25,6 +25,13 @@ Qwen4-35B-A3B uses its native sparse selections with a Turbo4 GPU hot ring
 and CPU backing. The 1M logical context profile configures 65,536 hot rows per
 attention layer and runs MTP on the GPU. [RTX 4080 prefill and decode comparison](benchmarks/qwen4-35b-a3b/README.md) · [Qwen4 build and tests](docs/qwen4-aco-benchmark.md)
 
+**Experimental portability work** includes guarded dense GQA profiles,
+shared sparse indexer operations and a [standalone C and Python interface](aco/README.md).
+The [implementation review](docs/aco-attention-portability.md) separates
+model coverage from the proposed [vLLM](docs/aco-vllm-port.md) and
+[Basalt](docs/aco-basalt-port.md) adapters. The release measurements above
+predate this work.
+
 `main` carries ACO releases and `upstream-buun` mirrors Buun. [Refresh and tag guide](docs/aco-upstream-refresh.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)

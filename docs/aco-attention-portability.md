@@ -3,6 +3,40 @@
 Base commit `dd3f10cf0` is the published 1.1.0 release on `main`. This is a
 source review. The changes planned here need validation before release.
 
+## What landed on the development branch
+
+The [portable library](../aco/README.md) exposes the dense controller and a
+generation-checked sparse resolver through C and Python. Its device header
+is used by the fork's Turbo4 CUDA row consumer. The runner-specific designs
+are [vLLM V1](aco-vllm-port.md) and [Basalt on Ada](aco-basalt-port.md).
+No build, model run, accuracy result or speedup is claimed for this branch.
+
+| Area | Implementation | Remaining limits |
+| --- | --- | --- |
+| Dense GQA | Added selective mode for Llama, Qwen3 and Qwen3MoE using the ordinary K/V cache. Admission now checks the actual attention layers and the four-probe limit. A contiguous view can read complete history. Encoded packing covers noncontiguous width-128 and width-256 history. | Single CUDA device, sequence zero, contiguous causal positions, matching K/V widths, fixed Turbo4, Flash Attention, 256-token pages. Width 256 is required for direct paged attention. Exact mode and hybrid MTP were not extended to these models. |
+| Dense policy | Corrected short and empty rank partitions and outward rounding. Reused decoded CPU rows, indexed page IDs, scored each candidate once and ranked only the needed quota. Indexed write tickets validate both generations and published ownership. | Dense page selection remains approximate after eviction. A shortlist can miss relevant history. |
+| Cache edits | Used ordered cells for short suffixes and retired stale host identities and summaries. Bounded the plain reserve mask by physical capacity. Live prefix reuse keeps the current cache. | A cut inside a host-only page is refused when it would destroy unaffected rows. The new plain profile disables serialized state, slot snapshots, position shifts and cross-sequence copies. |
+| Qwen4 QSA | Filled compact metadata from ordered cells and skipped the full slot map while all hot cell indices equal slot indices. Removed redundant gathered-mask reads only with a per-batch rank proof. The explicit mapping remains available after wrap or restore. | Host-backed QSA still requires the Qwen4 four-token layout. Tied positions and additional masking rules retain the native gathered mask. |
+| Other sparse models | Shared Lightning Indexer lowering. Token DSA can bypass a complete permutation and cache identical selection masks in one graph. DeepSeek 4.1 skips unrestricted candidate masks and drops the causal work bound in non-causal mode. | These are native graph changes. Latent caches, compressed windows and position blocks need separate storage adapters to use ACO tiering. |
+
+Use the [existing server options](aco.md#option-reference) for the new plain
+profile. A starting configuration for an eligible checkpoint is below.
+Choose a supported context length for the checkpoint and size hot pages
+for the available VRAM. A short chat should exercise the all-hot path
+before a request crosses the 32,768-token boundary in this example.
+
+```sh
+llama-server -m "$MODEL" -ngl 99 -np 1 -fa on -ctk turbo4 -ctv turbo4 \
+  -c 65536 -b 512 -ub 512 --kv-pager selective --kv-router probe-rerank \
+  --kv-page-size 256 --kv-hot-pages 128
+```
+
+For pooled Qwen4 and GLM5-Next graphs, backend probing only allows the
+unfused path when its largest estimated score intermediate fits within
+64 MiB. This is a conservative budget per tensor, not a measured total
+workspace. The streaming CPU implementation remains available for larger
+fallbacks. Quantized token indexers keep their existing fused execution.
+
 ## What should be shared
 
 Dense selection estimates which historical pages matter. Native sparse models
@@ -129,3 +163,17 @@ already separates logical host ownership and GPU leases for sparse models.
 also keeps selected data in GPU buffers with host backing in disaggregated
 decode. Reuse those runtimes' physical cache managers. Applying the dense
 controller to a learned sparse top-k would change the computation.
+
+### Third runner comparison
+
+For SGLang, the documented HiSparse path runs on the decode instance of
+a split prefill/decode deployment. That makes its hit detection, miss
+loading and per-request replacement policy useful comparison points.
+Keep the prefill transfer and host-pool setup separate in measurements.
+Capture a short sequence of selections immediately before device swap-in
+and compare resolved row contents and order after swap-in. Repeat with
+page recycling, partial verification acceptance and the exact same request
+on the original runner. Measure host bytes and missed rows separately from
+decode time. Prefetch has its own eligibility constraints, so record whether
+it actually ran. A single-process RTX 4080 experiment should start with the
+[Basalt RTX40 prefill plan](aco-basalt-port.md) or this fork's QSA path.
