@@ -11497,6 +11497,11 @@ size_t llama_context::state_seq_append_data(llama_seq_id seq_id, const uint8_t *
 }
 
 bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    // Refuse an unsupported image before touching caller-owned token output.
+    if (kv_pager.mode == llama_kv_pager_mode::selective && !llm_arch_is_hybrid(model.arch)) {
+        LLAMA_LOG_ERROR("%s: plain selective KV paging cannot load sessions\n", __func__);
+        return false;
+    }
     llama_file file(filepath, "rb");
 
     // sanity checks
@@ -11547,6 +11552,11 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 }
 
 bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    // Opening the session for writing would truncate an existing image.
+    if (kv_pager.mode == llama_kv_pager_mode::selective && !llm_arch_is_hybrid(model.arch)) {
+        LLAMA_LOG_ERROR("%s: plain selective KV paging cannot save sessions\n", __func__);
+        return false;
+    }
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_SESSION_MAGIC);
@@ -11749,6 +11759,12 @@ size_t llama_context::state_seq_apply_file_snapshot(
     if (tokens_out == nullptr) {
         *n_token_count_out = snapshot.token_count_;
         return size_t(snapshot.total_size_);
+    }
+    // Unlike a failed partial import, this capability refusal must leave
+    // the live sequence intact. Keep the metadata-only query above usable.
+    if (kv_pager.mode == llama_kv_pager_mode::selective && !llm_arch_is_hybrid(model.arch)) {
+        LLAMA_LOG_ERROR("%s: plain selective KV paging cannot restore sequence files\n", __func__);
+        return 0;
     }
     if (snapshot.token_count_ > n_token_capacity) {
         LLAMA_LOG_ERROR("%s: token count in sequence state file exceeded capacity! %u > %zu\n",

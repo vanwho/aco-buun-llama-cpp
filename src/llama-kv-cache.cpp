@@ -18549,6 +18549,14 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 }
 
 void llama_kv_cache::state_write_prepare() const {
+    // The plain selective cache has no portable image for the mix of
+    // resident and host-only pages. Refuse both whole and range exports.
+    if (is_plain_pager(model, pager_plan_)) {
+        throw std::runtime_error("plain selective KV paging does not support full or range checkpoints");
+    }
+    if (pager_plan_ && (!pager_ || pager_->snapshot().physical_page_count == 0)) {
+        throw std::runtime_error("bounded KV checkpoint requires an attached pager");
+    }
     if (vbr_vmm_active()) {
         // Settle in-flight degrade waves: the wave fence orders graph_compute, not the
         // tensor_get path io.write_tensor uses — an unsettled wave would serialize torn bytes
@@ -18584,6 +18592,10 @@ void llama_kv_cache::state_write_prepare() const {
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    // No recurrent or SWA state. The caller owns the sequence envelope.
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && is_plain_pager(model, pager_plan_)) {
+        return;
+    }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -18700,6 +18712,9 @@ void llama_kv_cache::state_write_range(llama_io_write_i & io, llama_seq_id seq_i
 }
 
 void llama_kv_cache::state_append_range(llama_io_read_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos p_limit) {
+    if (is_plain_pager(model, pager_plan_)) {
+        throw std::runtime_error("plain selective KV paging does not support range imports");
+    }
     vbr_mutation_op mutation_op(this, vbr_operation_kind::state_import,
             vbr_operation_class::state_api, seq_id, p0, p1,
             /*provenance_bearing=*/true);
@@ -18762,6 +18777,13 @@ void llama_kv_cache::state_append_range(llama_io_read_i & io, llama_seq_id seq_i
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    // Reject before state_read_sinfo() can clear, remap or scrub this cache.
+    if (is_plain_pager(model, pager_plan_)) {
+        if (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) {
+            return;
+        }
+        throw std::runtime_error("plain selective KV paging does not support full checkpoint imports");
+    }
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
 }
 
@@ -19530,6 +19552,11 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     const bool compact_pager = (n_layer & compact_state_marker) != 0;
     n_layer &= ~compact_state_marker;
 
+    if (pager_plan_ && !compact_pager) {
+        LLAMA_LOG_ERROR("%s: dense checkpoints cannot address bounded KV storage\n", __func__);
+        return false;
+    }
+
     if (n_layer != layers.size()) {
         LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, (uint32_t) layers.size());
         return false;
@@ -19903,6 +19930,11 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id) {
 
 // the cleared ranges mirror the write pattern of state_read_data() - keep both in sync
 void llama_kv_cache::state_clear_data(uint32_t strm, const slot_info & attempted) {
+    // Pager removal already retired the failed image. Logical cell indices
+    // cannot identify physical rows to scrub and may exceed the entire slab.
+    if (pager_plan_) {
+        return;
+    }
     // A mirrored or shared placement may still belong to another sequence. Only
     // unowned rows may be scrubbed, including on a failed range append.
     slot_info sinfo = attempted;
