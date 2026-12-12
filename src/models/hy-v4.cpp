@@ -407,7 +407,7 @@ ggml_tensor * llama_model_hy_v4::graph::build_attention_dsa(
     if (hparams.is_indexer_full(il)) {
         *last_top_k = build_indexer_top_k(model, inp_attn_dsa, cur, qr, inp_pos, il);
     }
-    GGML_ASSERT(*last_top_k != nullptr);
+    GGML_ASSERT(*last_top_k || inp_attn_dsa->selects_all());
 
     ggml_tensor * q = ggml_mul_mat(ctx0, layer.wq_b, qr);
 

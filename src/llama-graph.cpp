@@ -1576,7 +1576,10 @@ void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
 
     mctx->get_lid()->set_input_k_idxs(self_k_idxs_lid, ubatch);
 
-    mctx->get_lid()->set_input_kq_mask(self_kq_mask_lid, ubatch, cparams.causal_attn);
+    // All-row graphs still write index keys but have no score-mask consumer.
+    if (graph_input_allocated(self_kq_mask_lid)) {
+        mctx->get_lid()->set_input_kq_mask(self_kq_mask_lid, ubatch, cparams.causal_attn);
+    }
 
     // left unallocated when the indexer does not use the rotation
     if (self_k_rot_lid && self_k_rot_lid->buffer) {
@@ -4562,6 +4565,12 @@ ggml_tensor * llm_graph_context::build_dsa_top_k(
         ggml_tensor * q,
         ggml_tensor * weights,
                 int   il) const {
+    if (inp->selects_all()) {
+        // Leave the query and weight projections disconnected. The key write
+        // was expanded separately for later batches that exceed the budget.
+        return nullptr;
+    }
+
     ggml_tensor * k = inp->mctx->get_lid()->get_k(ctx0, il);
     const int64_t n_stream = k->ne[3];
     GGML_ASSERT(n_stream > 0 && n_tokens % n_stream == 0);
@@ -4583,6 +4592,36 @@ ggml_tensor * llm_graph_context::build_dsa_top_k(
     ggml_tensor * top_k = ggml_top_k(ctx0, score, int(count));
     cb(top_k, "top_k", il);
     return top_k;
+}
+
+ggml_tensor * llm_graph_context::build_lid_mask(ggml_tensor * mask, ggml_tensor * top_k) const {
+    const auto key = std::make_pair(mask, top_k);
+    const auto it = lid_masks.find(key);
+    if (it != lid_masks.end()) {
+        return it->second;
+    }
+
+    const int64_t n_kv = mask->ne[0];
+    const int64_t n_tps = mask->ne[1];
+    const int64_t n_stream = mask->ne[3];
+    const int64_t count = top_k->ne[0];
+    GGML_ASSERT(mask->ne[2] == 1 && top_k->type == GGML_TYPE_I32 && count > 0 && count <= n_kv);
+    GGML_ASSERT(top_k->ne[1] == n_tps && top_k->ne[2] == 1 && top_k->ne[3] == n_stream);
+
+    // SET_ROWS addresses axis 1. Keep the token and stream axes distinct.
+    ggml_tensor * ids = ggml_reshape_3d(ctx0, top_k, count, n_tps, n_stream);
+    ggml_tensor * selected = ggml_fill(ctx0, mask, -INFINITY);
+    selected = ggml_reshape_4d(ctx0, selected, 1, n_kv, n_tps, n_stream);
+
+    // The mask supplies only a shape for this out-of-place fill. A fresh leaf
+    // for every indexer would retain its storage for the entire graph.
+    ggml_tensor * zeros = ggml_fill(ctx0, ggml_view_1d(ctx0, mask, ggml_nelements(top_k), 0), 0.0f);
+    zeros = ggml_reshape_4d(ctx0, zeros, 1, count, n_tps, n_stream);
+    selected = ggml_set_rows(ctx0, selected, zeros, ids);
+    selected = ggml_reshape_4d(ctx0, selected, n_kv, n_tps, 1, n_stream);
+    selected = ggml_add(ctx0, selected, mask);
+    lid_masks.emplace(key, selected);
+    return selected;
 }
 
 ggml_tensor * llm_graph_context::build_attn_mha(
@@ -6129,39 +6168,17 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
     }
 
-    const auto & kq_mask = inp->get_kq_mask_mla();
-
-    // prepare new kq mask - starts filled with -INFINITY
-    ggml_tensor * kq_mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);
-
-    // reshape KQ mask into tensor with rows of size 1:
-    // [n_kv, n_batch, 1, n_stream] -> [1, n_kv, n_batch, n_stream]
-    kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], kq_mask_all->ne[3], kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
-
-    // reshape top_k indices: [n_top_k, n_batch, 1, n_stream] -> [n_top_k, n_batch, n_stream, 1]
-    ggml_tensor * top_k_3d = ggml_view_4d(ctx0, top_k, top_k->ne[0], top_k->ne[1], top_k->ne[3], 1, top_k->nb[1], top_k->nb[2], top_k->ne[3]*top_k->nb[3], 0);
-
-    // prepare zero-filled tensor with rows of size 1: [1, n_top_k, n_batch, n_stream]
-    // this will be our source of zero values for unmasking top k mask elements
-    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
-    zeros = ggml_fill(ctx0, zeros, 0.0f);
-
-    // modify KQ mask by unmasking elements that are in top_k indices
-    // ggml_set_rows([1, n_kv, n_batch, n_stream], [1, n_top_k, n_batch, n_stream], [n_top_k, n_batch, n_stream, 1])
-    ggml_tensor * kq_mask_top_k = ggml_set_rows(ctx0, kq_mask_all, zeros, top_k_3d);
-
-    // reshape to restore the original shape of KQ mask:
-    // [1, n_kv, n_batch, n_stream] -> [n_kv, n_batch, 1, n_stream]
-    kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k, kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, kq_mask_top_k->ne[3], kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
-
-    // combine with the original kq mask
-    kq_mask_top_k = ggml_add(ctx0, kq_mask_top_k, kq_mask);
+    GGML_ASSERT(top_k || inp->selects_all());
+    ggml_tensor * mask = inp->get_kq_mask_mla();
+    if (top_k) {
+        mask = build_lid_mask(mask, top_k);
+    }
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask_top_k, sinks, v_mla, top_k->ne[0], kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, mask, sinks, v_mla, top_k ? top_k->ne[0] : 0, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     if (wo) {

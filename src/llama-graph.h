@@ -718,6 +718,13 @@ public:
     ggml_tensor * get_kq_mask_mla() const { return self_kq_mask_mla_cnv; }
     ggml_tensor * get_kq_mask_lid() const { return self_kq_mask_lid; }
 
+    // A token indexer ranks every physical row, including padding. Selecting
+    // all of them is a permutation only when MLA and LID cover the same axes.
+    bool selects_all() const {
+        return ggml_are_same_shape(self_kq_mask_lid, self_kq_mask_mla) &&
+               self_kq_mask_lid->ne[0] <= hparams.indexer_top_k;
+    }
+
     ggml_tensor * self_k_idxs_mla = nullptr; // I64 [n_batch]
     ggml_tensor * self_k_idxs_lid = nullptr; // I64 [n_batch]
 
@@ -1260,6 +1267,8 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            cparams.fused_lid               == other.cparams.fused_lid               &&
+            hparams.indexer_top_k           == other.hparams.indexer_top_k           &&
             cparams.n_rs_seq                == other.cparams.n_rs_seq                &&
             cparams.dflash_fused_inject     == other.cparams.dflash_fused_inject     &&
             cparams.dflash_oneg_stage       == other.cparams.dflash_oneg_stage       &&
@@ -1465,6 +1474,8 @@ struct llm_graph_context {
     using hadamard_input_key = std::tuple<ggml_tensor *, ggml_tensor *, ggml_tensor *, int64_t, int64_t, int64_t>;
     mutable std::map<hadamard_input_key, ggml_tensor *> hadamard_inputs;
     mutable std::map<std::pair<ggml_tensor *, ggml_tensor *>, ggml_tensor *> segmented_inputs;
+    // Per-graph scatter results keyed by both the visibility mask and the exact row selection.
+    mutable std::map<std::pair<ggml_tensor *, ggml_tensor *>, ggml_tensor *> lid_masks;
     const llama_expert_banks * expert_banks = nullptr;
 
     // DDTree: tree-mode SSM buffers
@@ -1681,11 +1692,15 @@ struct llm_graph_context {
                    bool   allow_fused = true) const;
 
     // Token DSA only. The caller has already written this layer's index keys.
+    // A null result means the budget covers every row of the attention mask.
     ggml_tensor * build_dsa_top_k(
             const llm_graph_input_attn_k_dsa * inp,
             ggml_tensor * q,
             ggml_tensor * weights,
                     int   il) const;
+
+    // Scatter unique, stream-local top-k rows, then apply the original visibility mask.
+    ggml_tensor * build_lid_mask(ggml_tensor * mask, ggml_tensor * top_k) const;
 
     ggml_tensor * build_attn_mha(
             ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]

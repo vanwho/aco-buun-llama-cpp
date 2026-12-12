@@ -697,15 +697,10 @@ ggml_tensor * llama_model_deepseek4::graph::build_lid_top_k(
     const int64_t n_lid = inp_lid.kq_mask->ne[0];
     GGML_ASSERT(n_lid > 0);
 
-    // Every compressed candidate is selected while the padded history fits in top-k.
-    // Preserve the existing mask construction, but avoid the indexer query/router and
-    // selection work by supplying the complete candidate set directly.
-    if (n_lid <= hparams.indexer_top_k) {
-        ggml_tensor * top_k = ggml_arange(ctx0, 0.0f, float(n_lid), 1.0f);
-        top_k = ggml_repeat(ctx0, top_k, inp_lid.kq_mask);
-        top_k = ggml_cast(ctx0, top_k, GGML_TYPE_I32);
-        cb(top_k, "lid_top_k_all", il);
-        return top_k;
+    // The compressed-key writes are already in the graph. A full permutation
+    // of the CSA rows leaves the original mask unchanged, including padding.
+    if (n_lid <= hparams.indexer_top_k && ggml_are_same_shape(inp_lid.kq_mask, inp_dsv4->get_csa().kq_mask)) {
+        return nullptr;
     }
 
     ggml_tensor * indexer_q = build_lora_mm(layer.indexer_attn_q_b, qr, layer.indexer_attn_q_b_s, layer.indexer_attn_q_b_in_s);
@@ -759,22 +754,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_top_k_mask(
     GGML_ASSERT(kq_mask);
     GGML_ASSERT(top_k);
 
-    ggml_tensor * kq_mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);
-    kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], kq_mask_all->ne[3],
-            kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
-
-    ggml_tensor * top_k_3d = ggml_view_4d(ctx0, top_k, top_k->ne[0], top_k->ne[1], top_k->ne[3], 1,
-            top_k->nb[1], top_k->nb[2], top_k->ne[3]*top_k->nb[3], 0);
-
-    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
-    zeros = ggml_fill(ctx0, zeros, 0.0f);
-
-    ggml_tensor * kq_mask_top_k = ggml_set_rows(ctx0, kq_mask_all, zeros, top_k_3d);
-    kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k,
-            kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, kq_mask_top_k->ne[3],
-            kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
-
-    kq_mask_top_k = ggml_add(ctx0, kq_mask_top_k, kq_mask);
+    ggml_tensor * kq_mask_top_k = build_lid_mask(kq_mask, top_k);
     cb(kq_mask_top_k, name, il);
 
     return kq_mask_top_k;
@@ -840,7 +820,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_lid_attention(
     cb(k_all, "csa_k_all", il);
 
     ggml_tensor * raw_mask = inp_attn->get_kq_mask();
-    ggml_tensor * csa_mask = build_top_k_mask(inp_csa.kq_mask, top_k, "csa_top_k_mask", il);
+    ggml_tensor * csa_mask = top_k ? build_top_k_mask(inp_csa.kq_mask, top_k, "csa_top_k_mask", il) : inp_csa.kq_mask;
 
     ggml_tensor * kq_mask = ggml_concat(ctx0, raw_mask, csa_mask, 0);
     cb(kq_mask, "csa_lid_kq_mask", il);
@@ -848,7 +828,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_lid_attention(
     // Non-causal SWA_FULL media spans may unmask more than n_swa raw rows.
     // Keep the dense/bitmap path there rather than advertise a false finite bound.
     const int64_t n_kv_max = cparams.causal_attn ?
-        std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + top_k->ne[0] : 0;
+        std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + (top_k ? top_k->ne[0] : n_csa) : 0;
     ggml_tensor * out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, sinks, nullptr, n_kv_max, kq_scale, il, true);
     out = dsv4_turbo_unrotate(ctx0, out, k_all);
     if (k_rot) {
