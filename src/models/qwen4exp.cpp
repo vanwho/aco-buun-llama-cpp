@@ -886,7 +886,6 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     }
 
     // the QSA layers share one set of k-pool inputs
-    // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
     llm_graph_input_kpool * inp_kpool = nullptr;
     bool has_qsa_layer = false;
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
@@ -1077,6 +1076,15 @@ public:
     llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
     virtual ~llm_graph_input_kpool() = default;
 
+    // This proof concerns gathered rows only. Other layers in the same graph
+    // may still consume the ordinary mask, including short dense QSA batches.
+    bool rank_mask_sufficient(const llama_hparams & hp, const llama_cparams & cp,
+                              const llama_tree_mask * tree) const {
+        return cp.causal_attn && cp.n_seq_max == 1 && tree == nullptr &&
+               !hp.use_alibi && hp.f_max_alibi_bias == 0.0f && hp.swa_type == LLAMA_SWA_TYPE_NONE &&
+               mctx->kpool_causal_by_rank();
+    }
+
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
@@ -1105,6 +1113,7 @@ public:
         res &= n_new             == mctx->get_n_kpool_new();
         res &= hot_rows          == mctx->get_qsa_hot_rows();
         res &= all_hot           == mctx->qsa_all_hot();
+        res &= omit_gather_mask  == rank_mask_sufficient(params.hparams, params.cparams, params.tree_mask);
 
         return res;
     }
@@ -1112,7 +1121,7 @@ public:
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * pool_mask     = nullptr; // F16 fused or F32 portable [n_pool, n_tokens]
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
@@ -1122,6 +1131,7 @@ public:
     ggml_tensor * hot_map = nullptr;        // F32 [1, n_kv], hot slot plus one, zero for cold
     uint32_t hot_rows = 0;
     bool all_hot = false;
+    bool omit_gather_mask = false;
 
     struct archive_trace_params {
         size_t row_bytes;
@@ -1148,7 +1158,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    inp->pool_mask  = ggml_new_tensor_2d(ctx0, cparams.fused_lid ? GGML_TYPE_F16 : GGML_TYPE_F32, n_pool, n_tokens);
     // Singleton pools preserve the fork's ratio-1 checkpoints: each pooled key
     // is its normalized/rotated raw key and there is no incomplete tail.
     if (kpool > 1) {
@@ -1169,6 +1179,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new(n_tokens);
     inp->hot_rows = mctx_hyb->get_qsa_hot_rows();
     inp->all_hot = mctx_hyb->qsa_all_hot();
+    inp->omit_gather_mask = inp->rank_mask_sufficient(hparams, cparams, tree_mask);
     if (inp->hot_rows != 0 && std::getenv("LLAMA_QSA_TRACE_COLD") != nullptr) {
         inp->archive_trace.resize(hparams.n_layer_all);
     }
@@ -1308,8 +1319,7 @@ llama_model_qwen4exp::graph::qsa_selection llama_model_qwen4exp::graph::build_qs
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
-    res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
+    ggml_tensor * score = build_lid_score(q, pooled, weights, inp_kpool->pool_mask, il);
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
@@ -1540,7 +1550,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_gather(
         int                       il) {
     const auto * mctx_cur = inp->mctx;
 
-    auto * kq = inp->get_kq_mask();
+    auto * kq = inp_kpool->omit_gather_mask ? nullptr : inp->get_kq_mask();
     const int64_t width    = sel.rows->ne[0];
     const int64_t n_tps    = kq ? kq->ne[1] : ubatch.n_tokens;
     const int64_t n_stream = kq ? kq->ne[3] : 1;

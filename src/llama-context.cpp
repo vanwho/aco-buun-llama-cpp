@@ -727,7 +727,11 @@ llama_context::llama_context(
     cparams.auto_fgdn    = !params.no_fused_gdn;
 
     cparams.fused_lid = true;
-    cparams.auto_flid = false;
+    // These pool builders expose floating-point keys to both lowerings.
+    // Token indexers can retain quantized keys without a portable dot kernel.
+    cparams.auto_flid = cparams.offload_kqv && model.n_gpu_layers() > 0 &&
+        hparams.indexer_kpool > 0 && hparams.indexer_top_k > 0 &&
+        (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_GLM5_NEXT);
 
     cparams.fused_dsv4_hc_pre  = true;
     cparams.fused_dsv4_hc_comb = true;
@@ -2301,12 +2305,24 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         }
 
         bool device_mismatch = false;
+        bool bounded_lid = true;
+        bool found = false;
         for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
             if (node.op != probe.op) {
                 continue;
             }
 
             GGML_ASSERT(node.il >= 0);
+            found = true;
+            if (probe.op == LLM_FUSED_OP_LIGHTNING_INDEXER) {
+                // Unfused scores expand to [pools, queries, heads]. Bound each
+                // F32 intermediate at the largest batch, not the probe width.
+                // The fused CPU implementation streams over heads.
+                constexpr uint64_t max_elements = (64ull << 20) / sizeof(float);
+                const auto heads = uint64_t(node.tensor->src[0]->ne[1]);
+                const auto queries = std::max<uint32_t>(cparams.n_ubatch, n_tokens_probe);
+                bounded_lid &= heads && queries && uint64_t(node.tensor->ne[0]) <= max_elements / heads / queries;
+            }
 
             ggml_backend_t backend_fused = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
             ggml_backend_dev_t device_fused = backend_fused ? ggml_backend_get_device(backend_fused) : nullptr;
@@ -2326,10 +2342,18 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                         probe.name,
                         device_fused ? ggml_backend_dev_name(device_fused) : "none");
                 device_mismatch = true;
-                break;
+                if (probe.op != LLM_FUSED_OP_LIGHTNING_INDEXER) {
+                    break;
+                }
             }
         }
 
+        if (probe.op == LLM_FUSED_OP_LIGHTNING_INDEXER && (!found || (device_mismatch && !bounded_lid))) {
+            if (found) {
+                LLAMA_LOG_WARN("%s: keeping streaming CPU indexer to bound portable score workspace\n", func);
+            }
+            return;
+        }
         if (device_mismatch) {
             enabled = false;
             LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
@@ -7506,7 +7530,7 @@ void llama_context::set_causal_attn(bool value) {
 
     // QSA masks now have a causal-independent shape. DeepSeek's sparse-attention
     // bound still changes the backend workspace, so retain its reserve on a flip.
-    if (model.arch == LLM_ARCH_DEEPSEEK4) {
+    if (model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41) {
         sched_need_reserve = true;
     }
 }

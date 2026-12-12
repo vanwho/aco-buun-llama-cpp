@@ -1374,7 +1374,8 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     st.n_new       = 0;
     st.single_sequence = mem->get_kpool_by_order() && ubatch.n_seqs_unq == 1 &&
             lay.seqs[ubatch.seq_id[0][0]].pools.size() == lay.n_pool_real;
-    st.causal_by_rank = st.single_sequence && uses_compact_index() && idx->get_n_stream() == 1;
+    // Both pooled storage layouts use the same order-based membership.
+    st.causal_by_rank = st.single_sequence && idx->get_n_seq_max() == 1 && idx->get_n_stream() == 1;
     st.new_pools.clear();
     if (!st.single_sequence) {
         if (++st.generation == 0) {
