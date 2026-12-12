@@ -20027,7 +20027,10 @@ llama_kv_cache_context::llama_kv_cache_context(
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv,
         uint32_t         max_graph_seqs_limit) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
-    n_kv = kv->get_size();
+    // The plain reserve graph has no selection metadata yet. Match its mask
+    // to the maximum physical K/V view instead of allocating logical_ctx * B.
+    // Live batches compute their own positions and selected mask below.
+    n_kv = is_plain_pager(kv->model, kv->pager_plan_) ? kv->physical_kv_size_ : kv->get_size();
 
     const uint32_t n_stream_physical = kv->get_n_stream();
     if (max_graph_seqs_limit == 0 || n_stream_physical == 0) {
