@@ -1083,6 +1083,11 @@ std::vector<vbr_selected_page_host_view> llama_kv_pager_host::pages() const noex
     return catalog_.pages();
 }
 
+std::vector<llama_kv_page_id> llama_kv_pager_host::page_ids(llama_pos begin, llama_pos end) const {
+    std::lock_guard<std::mutex> lock(catalog_mutex_);
+    return catalog_.page_ids(begin, end);
+}
+
 bool llama_kv_pager_host::find_page(
         const llama_kv_page_id & page,
         vbr_selected_page_host_view & output) const noexcept {
@@ -2482,7 +2487,11 @@ void llama_kv_pager::remember_logical_page(
 
 void llama_kv_pager::forget_logical_page(
         const llama_kv_page_id & page) noexcept {
-    logical_catalogue_.erase(stable_page_identity_key(page));
+    // A retired host object may already have a newer owner at this key.
+    const auto it = logical_catalogue_.find(stable_page_identity_key(page));
+    if (it != logical_catalogue_.end() && it->second.id == page) {
+        logical_catalogue_.erase(it);
+    }
 }
 
 std::vector<llama_kv_routing_summary_config>
@@ -2514,10 +2523,15 @@ llama_kv_pager::routing_summary_configs() const noexcept {
 
 bool llama_kv_pager::invalidate_routing_summaries(
         const std::vector<llama_kv_page_id> & page_ids) noexcept {
+    return invalidate_routing_summaries(page_ids, residency_.snapshot());
+}
+
+bool llama_kv_pager::invalidate_routing_summaries(
+        const std::vector<llama_kv_page_id> & page_ids,
+        const llama_kv_residency_snapshot & snapshot) noexcept {
     if (page_ids.empty()) return true;
     try {
         llama_kv_routing_summary_status status;
-        const auto snapshot = residency_.snapshot();
         const auto affected = [&](const llama_kv_routing_summary_store & store) {
             return std::any_of(page_ids.begin(), page_ids.end(),
                     [&](const auto & id) { return store.contains(id); });
@@ -3177,6 +3191,7 @@ bool llama_kv_pager::invalidate_host_page(
         const llama_kv_page_id & page) noexcept {
     if (!invalidate_routing_summaries({ page })) return false;
     const bool invalidated = !host_ || host_->invalidate(page);
+    if (invalidated) forget_logical_page(page);
     for (auto & resident : pages_) {
         if (!resident.present || resident.record.id != page) continue;
         resident.record.host_valid = false;
@@ -4273,10 +4288,10 @@ llama_kv_pager_write_status llama_kv_pager::mutate(
                 (mutation.sequence_generation == 0 ||
                  page.record.id.sequence_generation == mutation.sequence_generation);
         };
+        const llama_pos begin = mutation.position_begin;
+        const llama_pos end = mutation.position_end > begin
+            ? mutation.position_end : std::numeric_limits<llama_pos>::max();
         const auto overlaps = [&](const page_state & page) {
-            const llama_pos begin = mutation.position_begin;
-            const llama_pos end = mutation.position_end > begin
-                ? mutation.position_end : std::numeric_limits<llama_pos>::max();
             return page.record.id.position_end > begin && page.record.id.position_begin < end;
         };
 
@@ -4313,6 +4328,7 @@ llama_kv_pager_write_status llama_kv_pager::mutate(
         auto next = pages_;
         auto next_slots = slot_pages_;
         uint32_t next_current = current_page_index_;
+        uint64_t next_generation = mutation_generation_;
         std::vector<llama_kv_page_id> query_frontier_pin_releases;
 
         if (mutation.release_sequence_pins) {
@@ -4397,7 +4413,7 @@ llama_kv_pager_write_status llama_kv_pager::mutate(
                 copy.record.id.sequence_id = mutation.destination_sequence_id;
                 copy.record.id.sequence_generation = mutation.sequence_generation != 0
                     ? mutation.sequence_generation : source.record.id.sequence_generation + 1;
-                copy.record.id.page_generation = uint32_t(++mutation_generation_);
+                copy.record.id.page_generation = uint32_t(++next_generation);
                 copy.record.pin_count = 0;
                 copy.record.host_valid = false;
                 copy.record.dirty = true;
@@ -4417,9 +4433,6 @@ llama_kv_pager_write_status llama_kv_pager::mutate(
                 next_slots[slot] = int32_t(copy_index);
             }
         } else {
-            const llama_pos begin = mutation.position_begin;
-            const llama_pos end = mutation.position_end > begin
-                ? mutation.position_end : std::numeric_limits<llama_pos>::max();
             if (mutation.sequence_id < 0 &&
                     mutation.kind != llama_kv_pager_mutation_kind::remove &&
                     mutation.kind != llama_kv_pager_mutation_kind::rewind) {
@@ -4455,10 +4468,7 @@ llama_kv_pager_write_status llama_kv_pager::mutate(
             }
             for (auto & page : next) {
                 if (!selected(page, mutation.sequence_id)) continue;
-                const bool touches = mutation.kind == llama_kv_pager_mutation_kind::shift
-                    ? page.record.id.position_end > begin && page.record.id.position_begin < end
-                    : page.record.id.position_end > begin && page.record.id.position_begin < end;
-                if (!touches) continue;
+                if (!overlaps(page)) continue;
                 if (mutation.kind == llama_kv_pager_mutation_kind::shift) {
                     if (mutation.shift % llama_pos(snapshot_.geometry.page_tokens) != 0) {
                         return llama_kv_pager_write_status::invalid_position;
@@ -4502,7 +4512,7 @@ llama_kv_pager_write_status llama_kv_pager::mutate(
                         page.record.state = full
                             ? llama_kv_page_state::gpu_dirty : llama_kv_page_state::filling_gpu;
                         if (!preserve_frontier_identity) {
-                            page.record.id.page_generation = uint32_t(++mutation_generation_);
+                            page.record.id.page_generation = uint32_t(++next_generation);
                         }
                         page.record.host_valid = false;
                         page.record.dirty = true;
@@ -4521,7 +4531,7 @@ llama_kv_pager_write_status llama_kv_pager::mutate(
                     }
                 }
                 if (mutation.kind == llama_kv_pager_mutation_kind::shift && page.present) {
-                    page.record.id.page_generation = uint32_t(++mutation_generation_);
+                    page.record.id.page_generation = uint32_t(++next_generation);
                     page.record.host_valid = false;
                     page.record.dirty = true;
                     page.generation_queued = false;
@@ -4550,13 +4560,6 @@ llama_kv_pager_write_status llama_kv_pager::mutate(
 
         auto tx = residency_.begin();
         const auto old_pages = tx.pages();
-        std::vector<llama_kv_page_id> summary_invalidations;
-        for (const auto & old : old_pages) {
-            const bool retained = std::any_of(next.begin(), next.end(), [&](const auto & candidate) {
-                return candidate.present && candidate.record.id == old.id;
-            });
-            if (!retained) summary_invalidations.push_back(old.id);
-        }
         if (mutation.release_sequence_pins) {
             for (const auto & old : old_pages) {
                 if ((mutation.sequence_id >= 0 &&
@@ -4578,32 +4581,22 @@ llama_kv_pager_write_status llama_kv_pager::mutate(
                 }
             }
         }
-        std::vector<llama_kv_page_id> host_invalidations;
-        const auto add_host_invalidation = [&](const llama_kv_page_id & id) {
-            if (!host_) return;
-            if (std::find(host_invalidations.begin(), host_invalidations.end(), id) ==
-                    host_invalidations.end()) {
-                host_invalidations.push_back(id);
-            }
-        };
+        // Cold pages outlive their resident records. Retire the same complete
+        // identities from the host, the logical inventory and every summary.
+        std::vector<llama_kv_page_id> invalidations;
         const auto host_selected = [&](const llama_kv_page_id & id,
                                        int32_t sequence) {
             return (sequence < 0 || id.sequence_id == sequence) &&
                 (mutation.sequence_generation == 0 ||
                  id.sequence_generation == mutation.sequence_generation);
         };
-        const auto host_overlaps = [&](const llama_kv_page_id & id) {
-            const llama_pos end = mutation.position_end > mutation.position_begin
-                ? mutation.position_end : std::numeric_limits<llama_pos>::max();
-            return id.position_end > mutation.position_begin &&
-                id.position_begin < end;
-        };
         if (host_) {
-            // Host-only pages are part of the exact authority even when they
-            // have no resident page_state. Include them in this mutation so a
-            // removed suffix cannot reappear after slot reuse.
-            for (const auto & view : host_->pages()) {
-                const auto & id = view.page.identity;
+            // Avoid copying every sealed unit and position on a short rewind.
+            const bool ranged = mutation.kind == llama_kv_pager_mutation_kind::remove ||
+                mutation.kind == llama_kv_pager_mutation_kind::rewind ||
+                mutation.kind == llama_kv_pager_mutation_kind::shift;
+            for (const auto & id : host_->page_ids(ranged ? begin : 0,
+                    ranged ? end : std::numeric_limits<llama_pos>::max())) {
                 bool invalidate = false;
                 switch (mutation.kind) {
                     case llama_kv_pager_mutation_kind::clear:
@@ -4623,11 +4616,20 @@ llama_kv_pager_write_status llama_kv_pager::mutate(
                             });
                         break;
                     default:
-                        invalidate = host_selected(id, mutation.sequence_id) &&
-                            host_overlaps(id);
+                        invalidate = host_selected(id, mutation.sequence_id);
+                        // Only a resident page has editable row validity. A
+                        // partial cut or shift of an immutable cold page would
+                        // discard rows still owned by the sequence.
+                        if (invalidate && (id.position_begin < begin || id.position_end > end ||
+                                mutation.kind == llama_kv_pager_mutation_kind::shift) &&
+                                std::none_of(old_pages.begin(), old_pages.end(),
+                                    [&](const auto & old) { return old.id == id; })) {
+                            residency_.rollback(tx);
+                            return llama_kv_pager_write_status::invalid_position;
+                        }
                         break;
                 }
-                if (invalidate) add_host_invalidation(id);
+                if (invalidate) invalidations.push_back(id);
             }
         }
         // Retain records for pages unaffected by this mutation. In particular, the
@@ -4637,7 +4639,9 @@ llama_kv_pager_write_status llama_kv_pager::mutate(
             const bool retained = std::any_of(next.begin(), next.end(), [&](const auto & candidate) {
                 return candidate.present && candidate.record.id == page.id;
             });
-            if (!retained) add_host_invalidation(page.id);
+            if (!retained && std::find(invalidations.begin(), invalidations.end(), page.id) == invalidations.end()) {
+                invalidations.push_back(page.id);
+            }
             const bool query_frontier_removed = std::any_of(
                 query_frontier_pin_releases.begin(), query_frontier_pin_releases.end(),
                 [&](const auto & id) {
@@ -4676,10 +4680,17 @@ llama_kv_pager_write_status llama_kv_pager::mutate(
                 return llama_kv_pager_write_status::transaction;
             }
         }
-        if (residency_.publish(tx) != llama_kv_residency_status::ok) {
+        // The table shares immutable snapshots. Build the new epoch privately
+        // so a failed summary update leaves the live table and backing intact.
+        auto next_residency = residency_;
+        if (next_residency.publish(tx) != llama_kv_residency_status::ok) {
             residency_.rollback(tx);
             return llama_kv_pager_write_status::transaction;
         }
+        if (!invalidate_routing_summaries(invalidations, next_residency.snapshot())) {
+            return llama_kv_pager_write_status::transaction;
+        }
+        residency_ = std::move(next_residency);
         pages_ = std::move(next);
         slot_pages_ = std::move(next_slots);
         current_page_index_ = next_current;
@@ -4687,22 +4698,15 @@ llama_kv_pager_write_status llama_kv_pager::mutate(
         for (auto & state_entry : turn_states_) {
             state_entry.second.mutable_page_table_epoch = snapshot_.mutable_page_table_epoch;
         }
-        for (const auto & old : old_pages) {
-            const bool retained = std::any_of(pages_.begin(), pages_.end(),
-                    [&](const auto & candidate) {
-                return candidate.present && candidate.record.id == old.id;
-            });
-            if (!retained) forget_logical_page(old.id);
+        for (const auto & id : invalidations) {
+            forget_logical_page(id);
+            if (host_) (void) host_->invalidate(id);
         }
         for (const auto & page : pages_) {
             if (page.present) remember_logical_page(page.record);
         }
         rebuild_maintenance_queue();
-        for (const auto & id : host_invalidations) {
-            (void) host_->invalidate(id);
-        }
-        invalidate_routing_summaries(summary_invalidations);
-        ++mutation_generation_;
+        mutation_generation_ = next_generation + 1;
         return llama_kv_pager_write_status::ok;
     } catch (...) {
         return llama_kv_pager_write_status::overflow;

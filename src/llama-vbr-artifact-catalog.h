@@ -134,6 +134,9 @@ public:
     // inventory to reconcile resident rows with canonical cold backing without
     // exposing the catalog's mutex-protected storage.
     std::vector<vbr_selected_page_host_view> pages() const noexcept;
+    // Mutations need only live identities intersecting [begin, end). Let
+    // allocation failure propagate so it cannot look like an empty catalog.
+    std::vector<llama_kv_page_id> page_ids(llama_pos begin, llama_pos end) const;
     // Retire accounting and drop catalog ownership of the payload. Immutable
     // reader copies remain valid until their last reference is released.
     // Retired slots are reusable; page_index is not a durable page identity.

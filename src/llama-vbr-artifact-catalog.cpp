@@ -464,6 +464,19 @@ llama_vbr_selected_page_host_catalog::pages() const noexcept {
     return output;
 }
 
+std::vector<llama_kv_page_id> llama_vbr_selected_page_host_catalog::page_ids(
+        llama_pos begin, llama_pos end) const {
+    std::vector<llama_kv_page_id> ids;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    for (const auto & page : impl_->pages) {
+        const auto & id = page.view.page.identity;
+        if (!page.view.obsolete && id.position_end > begin && id.position_begin < end) {
+            ids.push_back(id);
+        }
+    }
+    return ids;
+}
+
 bool llama_vbr_selected_page_host_catalog::invalidate(
         const vbr_selected_page_host_key & key) noexcept {
     std::lock_guard<std::mutex> lock(impl_->mutex);

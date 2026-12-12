@@ -227,6 +227,7 @@ public:
             const llama_kv_page_id & page,
             vbr_selected_page_host_view & output) const noexcept;
     std::vector<vbr_selected_page_host_view> pages() const noexcept;
+    std::vector<llama_kv_page_id> page_ids(llama_pos begin, llama_pos end) const;
     bool invalidate(const llama_kv_page_id & page) noexcept;
     vbr_selected_page_host_catalog_snapshot snapshot() const noexcept;
     vbr_h2d_chunk_ring * upload_ring() const noexcept { return upload_ring_.get(); }
@@ -1063,6 +1064,9 @@ private:
     std::vector<llama_kv_routing_summary_config> routing_summary_configs() const noexcept;
     bool invalidate_routing_summaries(
             const std::vector<llama_kv_page_id> & page_ids) noexcept;
+    bool invalidate_routing_summaries(
+            const std::vector<llama_kv_page_id> & page_ids,
+            const llama_kv_residency_snapshot & snapshot) noexcept;
     void queue_maintenance(page_state & page) noexcept;
     void remember_logical_page(const llama_kv_page_record & page) noexcept;
     void forget_logical_page(const llama_kv_page_id & page) noexcept;
