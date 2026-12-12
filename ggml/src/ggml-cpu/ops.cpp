@@ -9378,6 +9378,17 @@ void ggml_compute_forward_kv_page_rerank(const ggml_compute_params * params, ggm
     const int64_t dim = probes->ne[0], kv_heads = resident_keys->ne[0] / dim;
     const float scale = ggml_get_op_params_f32(dst, 0);
     const float softcap = ggml_get_op_params_f32(dst, 1);
+    const int64_t group = heads / kv_heads;
+    int64_t last_position = INT64_MIN;
+    for (int64_t probe = 0; probe < n_probes; ++probe) {
+        if (valid[5 + probe]) last_position = std::max(last_position, valid[1 + probe]);
+    }
+
+    struct channel_lse {
+        double maximum = -INFINITY;
+        double sum = 0.0;
+    };
+    std::vector<channel_lse> chunk(size_t(heads * n_probes));
     std::vector<float> decoded(size_t(dim * kv_heads));
     for (int64_t page = 0; page < n_pages; ++page) {
         const int64_t * desc = (const int64_t *) ((const char *) descriptors->data + page * descriptors->nb[1]);
@@ -9390,43 +9401,60 @@ void ggml_compute_forward_kv_page_rerank(const ggml_compute_params * params, ggm
             rows <= keys->ne[1] && slot <= (keys->ne[1] - rows) / page_size &&
             first_position <= INT64_MAX - (rows - 1) &&
             desc[5] == expected[0] && desc[6] == expected[1] && valid[0] == ids[0];
-        for (int64_t head = 0; head < heads; ++head) for (int64_t probe = 0; probe < n_probes; ++probe) {
-            const size_t out_index = size_t(page + n_pages * (head + heads * probe));
-            float * out = (float *) ((char *) dst->data + page * dst->nb[0] + head * dst->nb[1] + probe * dst->nb[2]);
-            *out = -INFINITY;
-            if (!eligible || !valid[5 + probe]) continue;
-            const int64_t kv_head = head / (heads / kv_heads);
-            const float old_m = *(const float *) ((const char *) state->data + 0 * state->nb[0] + page * state->nb[1] + head * state->nb[2] + probe * state->nb[3]);
-            const float old_s = *(const float *) ((const char *) state->data + 1 * state->nb[0] + page * state->nb[1] + head * state->nb[2] + probe * state->nb[3]);
-            double chunk_m = -INFINITY, chunk_s = 0.0;
+        // Decode a row once for all GQA heads and probes. Each channel still
+        // visits its causal rows in order and merges with prior chunks once.
+        if (eligible) {
+            std::fill(chunk.begin(), chunk.end(), channel_lse{});
             for (int64_t row = 0; row < rows; ++row) {
-                if (first_position + row > valid[1 + probe]) continue;
+                const int64_t position = first_position + row;
+                if (position > last_position) break;
                 const char * encoded = (const char *) keys->data + stream * keys->nb[2] +
                     (slot * page_size + row) * keys->nb[1];
                 dequantize_row_turbo4_0((const block_turbo4_0 *) encoded, decoded.data(), dim * kv_heads);
-                double dot = 0.0;
-                for (int64_t d = 0; d < dim; ++d) {
-                    const float q = *(const float *) ((const char *) probes->data + d * probes->nb[0] + head * probes->nb[1] + probe * probes->nb[2]);
-                    dot += double(q) * decoded[size_t(kv_head * dim + d)];
+                for (int64_t probe = 0; probe < n_probes; ++probe) {
+                    if (!valid[5 + probe] || position > valid[1 + probe]) continue;
+                    for (int64_t head = 0; head < heads; ++head) {
+                        const float * key = decoded.data() + (head / group) * dim;
+                        const char * query = (const char *) probes->data + head * probes->nb[1] + probe * probes->nb[2];
+                        double dot = 0.0;
+                        for (int64_t d = 0; d < dim; ++d) {
+                            const float q = *(const float *) (query + d * probes->nb[0]);
+                            dot += double(q) * key[d];
+                        }
+                        double logit = dot * scale;
+                        if (softcap > 0.0f) logit = softcap * std::tanh(logit / softcap);
+                        if (!std::isfinite(logit)) continue;
+                        auto & channel = chunk[size_t(head + heads * probe)];
+                        if (logit > channel.maximum) {
+                            channel.sum = channel.sum * std::exp(channel.maximum - logit) + 1.0;
+                            channel.maximum = logit;
+                        } else {
+                            channel.sum += std::exp(logit - channel.maximum);
+                        }
+                    }
                 }
-                double logit = dot * scale;
-                if (softcap > 0.0f) logit = softcap * std::tanh(logit / softcap);
-                if (!std::isfinite(logit)) continue;
-                if (logit > chunk_m) { chunk_s = chunk_s * std::exp(chunk_m - logit) + 1.0; chunk_m = logit; }
-                else chunk_s += std::exp(logit - chunk_m);
             }
+        }
+        for (int64_t head = 0; head < heads; ++head) for (int64_t probe = 0; probe < n_probes; ++probe) {
+            float * out = (float *) ((char *) dst->data + page * dst->nb[0] + head * dst->nb[1] + probe * dst->nb[2]);
+            *out = -INFINITY;
+            if (!eligible || !valid[5 + probe]) continue;
+            const auto & channel = chunk[size_t(head + heads * probe)];
+            const double chunk_m = channel.maximum, chunk_s = channel.sum;
+            char * prior = (char *) state->data + page * state->nb[1] + head * state->nb[2] + probe * state->nb[3];
+            const float old_m = *(const float *) prior;
+            const float old_s = *(const float *) (prior + state->nb[0]);
             if (chunk_s == 0.0 && old_s == 0.0f) continue;
             const double m = std::max<double>(old_m, chunk_m);
             const double s = (old_s == 0.0f ? 0.0 : old_s * std::exp(old_m - m)) +
                 (chunk_s == 0.0 ? 0.0 : chunk_s * std::exp(chunk_m - m));
             if (s > 0.0) {
-                *(float *) ((char *) state->data + page * state->nb[1] + head * state->nb[2] + probe * state->nb[3]) = float(m);
-                *(float *) ((char *) state->data + state->nb[0] + page * state->nb[1] + head * state->nb[2] + probe * state->nb[3]) = float(s);
+                *(float *) prior = float(m);
+                *(float *) (prior + state->nb[0]) = float(s);
                 *out = float(m + std::log(s));
             } else if (old_s > 0.0f) {
                 *out = old_m + std::log(old_s);
             }
-            (void) out_index;
         }
     }
 }
