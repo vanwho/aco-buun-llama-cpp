@@ -727,7 +727,8 @@ __global__ static void page_rank_bounded_order(const float * peak, const float *
             if (peak[index] > peak[best_index] || (peak[index] == peak[best_index] &&
                     (page_mean > best_mean || (page_mean == best_mean && page < best)))) best = page;
         }
-        if (best >= 0) ordered[combo * pages + rank] = best;
+        if (best < 0) break;
+        ordered[combo * pages + rank] = best;
     }
 }
 
@@ -742,6 +743,9 @@ __global__ static void page_rank_emit(const float * peak, const float * sum,
     for (int region = 0; region < 2; ++region) {
         const int output_begin = region == 0 ? 0 : k_resident;
         const int width = region == 0 ? k_resident : k_cold;
+        // A zero-width cold partition has no replacement slot, even if a
+        // head nominated a representative during normalization.
+        if (width == 0) continue;
         const int mean_combo = 2 + region;
         const int bound_combo = region;
         int source_count[2] = {0, 0};
@@ -756,6 +760,7 @@ __global__ static void page_rank_emit(const float * peak, const float * sum,
                     region == 0 ? 1 : 0, page_size, metadata_fields);
         }
         const int limit = min(width, eligible);
+        if (limit == 0) continue;
         const int seed = (limit + 1) / 2;
         int written = 0;
         if (region == 1) {

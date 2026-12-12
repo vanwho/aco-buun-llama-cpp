@@ -9195,6 +9195,7 @@ void ggml_compute_forward_kv_page_rank(const ggml_compute_params * params, ggml_
         return GGML_FP16_TO_FP32(*(const ggml_fp16_t *) ptr);
     };
     for (int region = 0; region < 2; ++region) {
+        if ((region == 0 ? k_resident : k_cold) == 0) continue;
         for (int64_t page = 0; page < n_pages; ++page) {
             eligible[size_t(region*n_pages + page)] = ggml_kv_page_select_eligible(
                 metadata, membership, query, page, region == 0 ? 1 : 0, page_size);
@@ -9296,15 +9297,19 @@ void ggml_compute_forward_kv_page_rank(const ggml_compute_params * params, ggml_
         });
         return out;
     };
-    std::vector<page_score> chosen;
+    // The host reads two fixed-width segments. Ineligible residents leave
+    // holes at the end of their segment even when cold pages are available.
+    auto * output = (ggml_kv_page_rank_record *) dst->data;
+    std::fill_n(output, k_resident + k_cold, ggml_kv_page_rank_record{-1, 0, 0.0f, 0.0f});
     for (int region = 0; region < 2; ++region) {
+        const int output_begin = region == 0 ? 0 : k_resident;
         const int width = region == 0 ? k_resident : k_cold;
         if (width == 0) continue;
+        const int64_t available = std::count(eligible.begin() + region*n_pages,
+                eligible.begin() + (region+1)*n_pages, uint8_t(1));
+        const int limit = int(std::min<int64_t>(width, available));
+        if (limit == 0) continue;
         auto a = scores_for(region, 0), b = scores_for(region, 1);
-        const int64_t cold_available = region == 1
-            ? std::count(eligible.begin() + region*n_pages,
-                         eligible.begin() + (region+1)*n_pages, uint8_t(1)) : 0;
-        const int limit = region == 1 ? int(std::min<int64_t>(width, cold_available)) : width;
         std::vector<page_score> merged;
         const auto better = [](const auto & x, const auto & y) {
             if (x.peak != y.peak) return x.peak > y.peak;
@@ -9345,7 +9350,7 @@ void ggml_compute_forward_kv_page_rank(const ggml_compute_params * params, ggml_
         }
         std::stable_sort(merged.begin(), merged.end(), better);
         if (int(merged.size()) > limit) merged.resize(size_t(limit));
-        const int seed = (limit + 1) / 2;
+        const int seed = limit / 2 + limit % 2;
         for (int i = 0; i < seed && i < int(a.size()) && int(merged.size()) < limit; ++i) add_unique(a[size_t(i)]);
         for (int i = 0; i < seed && i < int(b.size()) && int(merged.size()) < limit; ++i) add_unique(b[size_t(i)]);
         size_t ai = size_t(std::min<int>(seed, int(a.size()))), bi = size_t(std::min<int>(seed, int(b.size())));
@@ -9356,14 +9361,10 @@ void ggml_compute_forward_kv_page_rank(const ggml_compute_params * params, ggml_
             ++cursor; take_a = !take_a;
         }
         std::stable_sort(merged.begin(), merged.end(), better);
-        if (int(merged.size()) > width) merged.resize(size_t(width));
-        chosen.insert(chosen.end(), merged.begin(), merged.end());
+        for (size_t i = 0; i < merged.size(); ++i) {
+            output[output_begin + i] = {merged[i].id, 1u, merged[i].peak, merged[i].mean};
+        }
     }
-    auto * output = (ggml_kv_page_rank_record *) dst->data;
-    const int output_count = k_resident + k_cold;
-    for (int i = 0; i < output_count; ++i) output[i] = {-1, 0, 0.0f, 0.0f};
-    for (size_t i = 0; i < chosen.size() && i < size_t(output_count); ++i)
-        output[i] = {chosen[i].id, 1u, chosen[i].peak, chosen[i].mean};
 }
 
 void ggml_compute_forward_kv_page_rerank(const ggml_compute_params * params, ggml_tensor * dst) {
