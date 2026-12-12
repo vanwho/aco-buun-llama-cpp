@@ -4525,6 +4525,66 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
+ggml_tensor * llm_graph_context::build_lid_score(
+        ggml_tensor * q,
+        ggml_tensor * k,
+        ggml_tensor * weights,
+        ggml_tensor * mask,
+                int   il,
+               bool   allow_fused) const {
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->ne[0] == k->ne[0] && k->ne[1] == 1 && q->ne[3] == k->ne[3]);
+    GGML_ASSERT(weights->ne[0] == q->ne[1] && weights->ne[1] == q->ne[2] &&
+                weights->ne[2] == 1 && weights->ne[3] == q->ne[3]);
+    GGML_ASSERT(mask->ne[0] == k->ne[2] && mask->ne[1] == q->ne[2] &&
+                mask->ne[2] == 1 && mask->ne[3] > 0 && q->ne[3] % mask->ne[3] == 0);
+
+    if (allow_fused && cparams.fused_lid && mask->type == GGML_TYPE_F16) {
+        ggml_tensor * score = ggml_lightning_indexer(ctx0, q, k, weights, mask);
+        res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
+        return score;
+    }
+
+    // [N, T, H, S] -> [H, T, N, S] for ReLU and reduction. Weighting
+    // must follow ReLU because learned head weights can be negative.
+    ggml_tensor * kq = ggml_mul_mat(ctx0, ggml_permute(ctx0, k, 0, 2, 1, 3),
+                                         ggml_permute(ctx0, q, 0, 2, 1, 3));
+    kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3));
+    cb(kq, "indexer_kq", il);
+    ggml_tensor * score = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_relu(ctx0, kq), weights));
+    score = ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3));
+    return ggml_add(ctx0, score, mask->type == GGML_TYPE_F32 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F32));
+}
+
+ggml_tensor * llm_graph_context::build_dsa_top_k(
+        const llm_graph_input_attn_k_dsa * inp,
+        ggml_tensor * q,
+        ggml_tensor * weights,
+                int   il) const {
+    ggml_tensor * k = inp->mctx->get_lid()->get_k(ctx0, il);
+    const int64_t n_stream = k->ne[3];
+    GGML_ASSERT(n_stream > 0 && n_tokens % n_stream == 0);
+    GGML_ASSERT(q->ne[2] == n_tokens && weights->ne[1] == n_tokens);
+    const int64_t n_tps = n_tokens / n_stream;
+    q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], n_tps, n_stream,
+            q->nb[1], q->nb[2], q->nb[2]*n_tps, 0);
+    weights = ggml_view_4d(ctx0, weights, weights->ne[0], n_tps, 1, n_stream,
+            weights->nb[1], weights->nb[1]*n_tps, weights->nb[1]*n_tps, 0);
+
+    // Scale the small weight tensor before scoring the entire key history.
+    weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(q->ne[0]*q->ne[1])));
+    cb(weights, "indexer_weights", il);
+    ggml_tensor * score = build_lid_score(q, k, weights, inp->get_kq_mask_lid(), il);
+    cb(score, "indexer_score", il);
+
+    const int64_t count = std::min<int64_t>(score->ne[0], hparams.indexer_top_k);
+    GGML_ASSERT(count > 0 && count <= INT32_MAX);
+    ggml_tensor * top_k = ggml_top_k(ctx0, score, int(count));
+    cb(top_k, "top_k", il);
+    return top_k;
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,

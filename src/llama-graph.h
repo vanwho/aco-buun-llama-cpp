@@ -723,7 +723,7 @@ public:
 
     ggml_tensor * self_kq_mask_mla     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_mla_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
-    ggml_tensor * self_kq_mask_lid     = nullptr; // F32     [n_kv, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_kq_mask_lid     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_lid_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
 
     ggml_tensor * self_k_rot_lid = nullptr;
@@ -1669,6 +1669,23 @@ struct llm_graph_context {
     //
     // attention
     //
+
+    // Score each key by summing signed, pre-scaled weights times rectified head dots.
+    // The model supplies the projections, rotations and visibility bias.
+    ggml_tensor * build_lid_score(
+            ggml_tensor * q,       // [D, H, T, S]
+            ggml_tensor * k,       // [D, 1, N, S]
+            ggml_tensor * weights, // [H, T, 1, S]
+            ggml_tensor * mask,    // [N, T, 1, S] or broadcast over streams
+                    int   il,
+                   bool   allow_fused = true) const;
+
+    // Token DSA only. The caller has already written this layer's index keys.
+    ggml_tensor * build_dsa_top_k(
+            const llm_graph_input_attn_k_dsa * inp,
+            ggml_tensor * q,
+            ggml_tensor * weights,
+                    int   il) const;
 
     ggml_tensor * build_attn_mha(
             ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]

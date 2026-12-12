@@ -842,7 +842,6 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             GGML_ASSERT(!pick_blk || cand_pin->ne[0] == n_blk);
             GGML_ASSERT(!use_blk  || cand_n_comp == n_comp);
 
-            ggml_tensor * ik_p = fused_idx ? nullptr : ggml_permute(ctx0, ik, 0, 2, 1, 3);
             std::vector<ggml_tensor *> parts_top_k;
             std::vector<ggml_tensor *> parts_sel;
             for (int64_t t0 = 0; t0 < n_tok; t0 += chunk) {
@@ -850,20 +849,10 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 const auto rows = [&](ggml_tensor * t) {
                     return ggml_view_4d(ctx0, t, t->ne[0], nc, 1, n_stream, t->nb[1], t->nb[2], t->nb[3], t0*t->nb[1]);
                 };
-                ggml_tensor * score = nullptr;
-                if (fused_idx) {
-                    score = ggml_lightning_indexer(ctx0, iq, ik, iw, ci.kq_mask);
-                    res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
-                } else {
-                    ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
-
-                    ggml_tensor * kq = ggml_mul_mat(ctx0, ik_p, ggml_permute(ctx0, iqc, 0, 2, 1, 3));
-                    kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3));
-                    score = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_relu(ctx0, kq), rows(iw)));
-                    ggml_tensor * mask  = rows(ci.kq_mask);
-                    score = ggml_add(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3)),
-                            mask->type == GGML_TYPE_F32 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F32));
-                }
+                ggml_tensor * iqc = fused_idx ? iq : ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream,
+                        iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
+                ggml_tensor * score = build_lid_score(iqc, ik, fused_idx ? iw : rows(iw),
+                        fused_idx ? ci.kq_mask : rows(ci.kq_mask), il, fused_idx);
                 cb(score, "idx_score", il);
 
                 if (pick_blk) {
