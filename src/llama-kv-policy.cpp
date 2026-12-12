@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <limits>
-#include <set>
+#include <unordered_map>
 
 namespace {
 
@@ -54,10 +54,6 @@ uint64_t normalized(uint64_t value, uint64_t maximum) {
 uint64_t weighted_normalized(uint64_t value, uint64_t maximum, uint32_t weight) {
     return (normalized(value, maximum) * uint64_t(weight)) /
         LLAMA_KV_POLICY_WEIGHT_SCALE;
-}
-
-bool contains(const std::vector<uint64_t> & values, uint64_t id) {
-    return std::find(values.begin(), values.end(), id) != values.end();
 }
 
 struct quota_split {
@@ -182,46 +178,21 @@ llama_kv_policy_decision llama_kv_policy_decide(
             return out;
         }
 
-        std::set<uint64_t> ids;
-        for (const auto & page : trace.pages) {
-            if (page.id == 0 || !ids.insert(page.id).second) {
+        // Use the index for lookups only. Trace order still controls pins,
+        // fallback selection and evidence records, including for sparse IDs.
+        const size_t n_pages = trace.pages.size();
+        std::unordered_map<uint64_t, size_t> index;
+        index.reserve(n_pages);
+        uint64_t mandatory = 0;
+        uint64_t max_ema = 0, max_peak = 0, max_frequency = 0, max_recency = 0;
+        uint64_t max_fault = 0, max_dirty = 0, max_age = 0;
+        for (size_t i = 0; i < n_pages; ++i) {
+            const auto & page = trace.pages[i];
+            if (page.id == 0 || !index.emplace(page.id, i).second) {
                 out.status = llama_kv_policy_status::invalid_trace;
                 return out;
             }
-        }
-        auto find = [&](uint64_t id) -> const llama_kv_policy_page * {
-            for (const auto & page : trace.pages) if (page.id == id) return &page;
-            return nullptr;
-        };
-        auto add = [&](const llama_kv_policy_page & page, llama_kv_policy_reason reason,
-                       uint64_t score = 0) {
-            if (contains(out.target, page.id) || out.target.size() >= config.capacity_pages) return false;
-            out.target.push_back(page.id);
-            out.records.push_back(record(page.id, reason, score));
-            return true;
-        };
-
-        uint64_t mandatory = 0;
-        for (const auto & page : trace.pages) {
             mandatory += controller_pinned(page) || page.id == trace.write_page;
-        }
-        if (mandatory > config.capacity_pages) {
-            out.status = llama_kv_policy_status::pin_overflow;
-            return out;
-        }
-        auto mandatory_add = [&](uint64_t id) {
-            const auto * page = find(id);
-            if (page) add(*page, llama_kv_policy_reason::mandatory);
-        };
-        mandatory_add(trace.write_page);
-        for (const auto & page : trace.pages) if (controller_pinned(page)) add(page, llama_kv_policy_reason::mandatory);
-
-        const uint32_t available = config.capacity_pages - uint32_t(mandatory);
-        const quota_split effective = resolve_quotas(config, available);
-
-        uint64_t max_ema = 0, max_peak = 0, max_frequency = 0, max_recency = 0;
-        uint64_t max_fault = 0, max_dirty = 0, max_age = 0;
-        for (const auto & page : trace.pages) {
             max_ema = std::max(max_ema, page.attention_ema_q);
             max_peak = std::max(max_peak, page.recent_peak_q);
             max_frequency = std::max(max_frequency,
@@ -231,7 +202,44 @@ llama_kv_policy_decision llama_kv_policy_decide(
             max_dirty = std::max(max_dirty, page.dirty_cost);
             max_age = std::max(max_age, page.age);
         }
-        auto score = [&](const llama_kv_policy_page & page) {
+        if (mandatory > config.capacity_pages) {
+            out.status = llama_kv_policy_status::pin_overflow;
+            return out;
+        }
+
+        struct page_state {
+            uint64_t score = 0;
+            bool previous = false;
+            bool selected = false;
+        };
+        std::vector<page_state> state(n_pages);
+        for (uint64_t id : previous_target) {
+            const auto it = index.find(id);
+            if (it != index.end()) state[it->second].previous = true;
+        }
+        out.target.reserve(std::min<size_t>(config.capacity_pages, n_pages));
+        out.records.reserve(n_pages);
+        auto add = [&](size_t i, llama_kv_policy_reason reason) {
+            if (state[i].selected || out.target.size() >= config.capacity_pages) return;
+            const uint64_t id = trace.pages[i].id;
+            state[i].selected = true;
+            out.target.push_back(id);
+            out.records.push_back(record(id, reason, state[i].score));
+            (state[i].previous ? out.keeps : out.adds).push_back(id);
+        };
+        const auto write = index.find(trace.write_page);
+        if (write != index.end()) add(write->second, llama_kv_policy_reason::mandatory);
+        for (size_t i = 0; i < n_pages; ++i) {
+            if (controller_pinned(trace.pages[i])) add(i, llama_kv_policy_reason::mandatory);
+        }
+
+        const uint32_t available = config.capacity_pages - uint32_t(mandatory);
+        const quota_split effective = resolve_quotas(config, available);
+
+        for (size_t i = 0; i < n_pages; ++i) {
+            // Mandatory records intentionally carry zero and are not victims.
+            if (state[i].selected) continue;
+            const auto & page = trace.pages[i];
             // Inputs are normalized independently before applying the locked
             // release weights. This keeps the policy deterministic when a
             // trace omits one evidence stream and makes the coefficients
@@ -245,86 +253,87 @@ llama_kv_policy_decision llama_kv_policy_decide(
                     config.frequency_weight) +
                 weighted_normalized(page.recency, max_recency,
                     config.recency_weight) + page.hysteresis_q;
-            if (contains(previous_target, page.id)) value += config.hysteresis_q;
+            if (state[i].previous) value += config.hysteresis_q;
             const uint64_t cost = normalized(page.fault_cost, max_fault) + normalized(page.dirty_cost, max_dirty);
             const uint64_t decay = normalized(page.age, max_age);
-            return value > cost + decay ? value - cost - decay : 0;
-        };
-        auto rank = [&](bool (*predicate)(const llama_kv_policy_page &)) {
-            std::vector<const llama_kv_policy_page *> values;
-            for (const auto & page : trace.pages) if (predicate(page) && !contains(out.target, page.id)) values.push_back(&page);
-            std::sort(values.begin(), values.end(), [&](const auto * lhs, const auto * rhs) {
-                const uint64_t ls = score(*lhs), rs = score(*rhs);
-                if (ls != rs) return ls > rs;
-                return lhs->id < rhs->id;
-            });
-            return values;
-        };
-        auto take = [&](const std::vector<const llama_kv_policy_page *> & values,
+            state[i].score = value > cost + decay ? value - cost - decay : 0;
+        }
+
+        // Only the quota-sized prefix is consumed. Unique page IDs make
+        // the order total even when all normalized scores are equal.
+        std::vector<size_t> candidates;
+        candidates.reserve(n_pages);
+        auto take = [&](bool (*predicate)(const llama_kv_policy_page &),
                         uint32_t limit, llama_kv_policy_reason reason) {
-            for (const auto * page : values) {
-                if (limit == 0 || out.target.size() >= config.capacity_pages) break;
-                if (add(*page, reason, score(*page))) --limit;
+            if (!limit || out.target.size() >= config.capacity_pages) return;
+            candidates.clear();
+            for (size_t i = 0; i < n_pages; ++i) {
+                if (!state[i].selected && predicate(trace.pages[i])) candidates.push_back(i);
             }
+            const size_t count = std::min<size_t>({
+                    limit, candidates.size(), config.capacity_pages - out.target.size()});
+            std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(),
+                    [&](size_t lhs, size_t rhs) {
+                const uint64_t ls = state[lhs].score, rs = state[rhs].score;
+                if (ls != rs) return ls > rs;
+                return trace.pages[lhs].id < trace.pages[rhs].id;
+            });
+            for (size_t j = 0; j < count; ++j) add(candidates[j], reason);
         };
         auto is_recent = [](const llama_kv_policy_page & p) { return p.recent; };
         auto is_structural = [](const llama_kv_policy_page & p) { return p.structural || p.anchor; };
         auto is_historical = [](const llama_kv_policy_page & p) { return p.resident || p.attention_observed; };
         auto is_transient = [](const llama_kv_policy_page & p) { return !p.resident && !p.attention_observed; };
-        take(rank(is_recent), effective.recent, llama_kv_policy_reason::recent);
-        take(rank(is_structural), effective.structural, llama_kv_policy_reason::structural);
+        take(is_recent, effective.recent, llama_kv_policy_reason::recent);
+        take(is_structural, effective.structural, llama_kv_policy_reason::structural);
 
         auto include_ids = [&](const std::vector<uint64_t> & values, llama_kv_policy_reason reason) {
             for (uint64_t id : values) {
-                const auto * page = find(id);
-                if (page && out.target.size() < config.capacity_pages) add(*page, reason, score(*page));
+                if (out.target.size() >= config.capacity_pages) break;
+                const auto it = index.find(id);
+                if (it != index.end()) add(it->second, reason);
             }
         };
         include_ids(trace.summary_top_k, llama_kv_policy_reason::summary);
-        take(rank(is_historical), effective.historical, llama_kv_policy_reason::retention);
+        take(is_historical, effective.historical, llama_kv_policy_reason::retention);
         include_ids(trace.exploration, llama_kv_policy_reason::exploration);
-        take(rank(is_transient), effective.transient, llama_kv_policy_reason::exploration);
+        take(is_transient, effective.transient, llama_kv_policy_reason::exploration);
 
-        auto has_record = [&](uint64_t id) {
-            for (const auto & entry : out.records) if (entry.id == id) return true;
-            return false;
-        };
-        for (const auto & page : trace.pages) {
+        candidates.clear();
+        for (size_t i = 0; i < n_pages; ++i) {
+            const auto & page = trace.pages[i];
             if (!page.attention_observed) {
                 ++out.unavailable_evidence;
-                if (!has_record(page.id)) {
+                // Before fallback, only selected pages have a record. A
+                // missing-evidence record may precede retention or eviction.
+                if (!state[i].selected) {
                     out.records.push_back(record(page.id, llama_kv_policy_reason::unavailable));
                 }
             }
-            if (out.target.size() >= config.capacity_pages) continue;
-            if (!contains(out.target, page.id)) add(page, llama_kv_policy_reason::retention, score(page));
-        }
-
-        for (uint64_t id : out.target) {
-            if (contains(previous_target, id)) out.keeps.push_back(id);
-            else out.adds.push_back(id);
-        }
-        std::vector<const llama_kv_policy_page *> victim_pages;
-        for (const auto & page : trace.pages) {
-            if (page.resident && !contains(out.target, page.id) && !controller_pinned(page)) {
-                victim_pages.push_back(&page);
+            add(i, llama_kv_policy_reason::retention);
+            if (page.resident && !state[i].selected && !controller_pinned(page)) {
+                candidates.push_back(i);
             }
         }
-        std::sort(victim_pages.begin(), victim_pages.end(), [&](const auto * lhs, const auto * rhs) {
-            const uint64_t ls = score(*lhs), rs = score(*rhs);
+        std::sort(candidates.begin(), candidates.end(), [&](size_t lhs, size_t rhs) {
+            const uint64_t ls = state[lhs].score, rs = state[rhs].score;
             if (ls != rs) return ls < rs;
-            return lhs->id < rhs->id;
+            return trace.pages[lhs].id < trace.pages[rhs].id;
         });
-        for (const auto * page : victim_pages) {
-            out.victims.push_back(page->id);
-            out.records.push_back(record(page->id, llama_kv_policy_reason::victim, score(*page)));
+        out.victims.reserve(candidates.size());
+        for (size_t i : candidates) {
+            const uint64_t id = trace.pages[i].id;
+            out.victims.push_back(id);
+            out.records.push_back(record(id, llama_kv_policy_reason::victim, state[i].score));
         }
         out.status = llama_kv_policy_status::ok;
         return out;
     } catch (...) {
-        out.status = llama_kv_policy_status::unavailable;
-        out.target.clear(); out.adds.clear(); out.keeps.clear(); out.victims.clear(); out.records.clear();
-        return out;
+        // No partial records, counters or scratch allocations escape.
+        llama_kv_policy_decision refused;
+        refused.status = llama_kv_policy_status::unavailable;
+        refused.epoch = trace.epoch;
+        return refused;
     }
 }
 
