@@ -9387,7 +9387,9 @@ void ggml_compute_forward_kv_page_rerank(const ggml_compute_params * params, ggm
         const ggml_tensor * keys = key_set == 0 ? resident_keys : staged_keys;
         const bool eligible = desc[7] != 0 && logical >= 0 && slot >= 0 && rows > 0 &&
             (key_set == 0 || key_set == 1) && page_size > 0 && rows <= page_size && stream >= 0 && stream < keys->ne[2] &&
-            slot <= (keys->ne[1] - rows) / page_size && desc[5] == expected[0] && desc[6] == expected[1] && valid[0] == ids[0];
+            rows <= keys->ne[1] && slot <= (keys->ne[1] - rows) / page_size &&
+            first_position <= INT64_MAX - (rows - 1) &&
+            desc[5] == expected[0] && desc[6] == expected[1] && valid[0] == ids[0];
         for (int64_t head = 0; head < heads; ++head) for (int64_t probe = 0; probe < n_probes; ++probe) {
             const size_t out_index = size_t(page + n_pages * (head + heads * probe));
             float * out = (float *) ((char *) dst->data + page * dst->nb[0] + head * dst->nb[1] + probe * dst->nb[2]);
@@ -9599,12 +9601,18 @@ void ggml_compute_forward_kv_query_probes(
 
 // ggml_compute_forward_kv_page_summary
 
+// A step in binary32 usually rounds back to the same half. Move by one
+// binary16 code when nearest rounding would exclude the decoded extremum.
 static ggml_fp16_t ggml_kv_page_summary_lower(float value) {
-    return ggml_fp32_to_fp16(std::nextafter(value, -INFINITY));
+    const ggml_fp16_t half = ggml_fp32_to_fp16(value);
+    if (ggml_fp16_to_fp32(half) <= value) return half;
+    return ggml_fp16_t(value < 0.0f ? half + 1 : half - 1);
 }
 
 static ggml_fp16_t ggml_kv_page_summary_upper(float value) {
-    return ggml_fp32_to_fp16(std::nextafter(value, INFINITY));
+    const ggml_fp16_t half = ggml_fp32_to_fp16(value);
+    if (ggml_fp16_to_fp32(half) >= value) return half;
+    return ggml_fp16_t(value < 0.0f ? half - 1 : half + 1);
 }
 
 void ggml_compute_forward_kv_page_summary(
@@ -9654,8 +9662,8 @@ void ggml_compute_forward_kv_page_summary(
         const int64_t stream = page_data[5];
         if (page_data[6] == 0 || page_data[7] == 0 || physical_slot < 0 ||
                 stream < 0 || stream >= k->ne[2] || valid_rows <= 0 ||
-                valid_rows > page_size || physical_slot >
-                    (k->ne[1] - valid_rows) / page_size) {
+                valid_rows > page_size || valid_rows > k->ne[1] ||
+                physical_slot > (k->ne[1] - valid_rows) / page_size) {
             continue;
         }
 

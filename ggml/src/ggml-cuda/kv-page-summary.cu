@@ -35,7 +35,7 @@ __global__ void kv_page_summary_kernel(
     const int64_t stream = page_data[5];
     const bool update = page_data[6] != 0 && page_data[7] != 0 &&
         physical_slot >= 0 && valid_rows > 0 && valid_rows <= page_size &&
-        stream >= 0 && stream < k_streams &&
+        stream >= 0 && stream < k_streams && valid_rows <= k_rows &&
         physical_slot <= (k_rows - valid_rows) / page_size;
 
     for (int coord = threadIdx.x; coord < dim; coord += blockDim.x) {

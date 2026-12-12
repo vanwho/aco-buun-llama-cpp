@@ -18,8 +18,10 @@ __global__ void kv_page_rerank_kernel(
     const int64_t slot=d[1],rows=d[2],stream=d[3],psz=d[4],first=d[8],set=d[9];
     const char * keys=set==0?resident:staged;const size_t k1=set==0?rk1:sk1,k2=set==0?rk2:sk2;
     const int nrows=set==0?rr:sr,nstreams=set==0?rs:ss;
-    const bool eligible=d[7]&&d[0]>=0&&slot>=0&&rows>0&&(set==0||set==1)&&psz>0&&rows<=psz&&stream>=0&&stream<nstreams&&slot<=(nrows-rows)/psz&&
-        d[5]==expected[0]&&d[6]==expected[1]&&validity[0]==identity[0];
+    const bool eligible = d[7] && d[0] >= 0 && slot >= 0 && rows > 0 && (set == 0 || set == 1) &&
+        psz > 0 && rows <= psz && stream >= 0 && stream < nstreams &&
+        rows <= nrows && slot <= (nrows - rows) / psz && first <= INT64_MAX - (rows - 1) &&
+        d[5] == expected[0] && d[6] == expected[1] && validity[0] == identity[0];
     constexpr int MAX_OUT=64, MAX_D=256;const int nout=group*nq;
     if(threadIdx.x==0)for(int o=0;o<nout;++o){int h=kh*group+o/nq,q=o%nq;*(float *)((char *)output+page*out0+h*out1+q*out2)=-INFINITY;}
     if(!eligible)return;
