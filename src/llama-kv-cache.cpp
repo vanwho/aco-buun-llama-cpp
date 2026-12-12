@@ -3610,7 +3610,7 @@ void llama_kv_cache::note_kv_pager_attention(int32_t sequence_id,
         const std::vector<uint32_t> & selected, int64_t first, int64_t last) {
     auto pending = pager_pending_turns_.find(sequence_id);
     if (pager_ == nullptr || pending == pager_pending_turns_.end() ||
-            pager_->turn_state(sequence_id).phase != llama_kv_pager_turn_phase::query_provisional) return;
+            pager_->turn_phase(sequence_id) != llama_kv_pager_turn_phase::query_provisional) return;
     if (pending->second.certificate.observed() && first < pending->second.query_start)
         pending->second.certificate.invalidate();
     if (pending->second.certificate.observed() &&
@@ -4012,7 +4012,7 @@ bool llama_kv_cache::commit_kv_pager_query(
         if (!pager_query_publication_.complete && pager_router_job_ != nullptr &&
                 pager_router_job_->owner_state().stage == llama_kv_router_owner_stage::ready &&
                 pager_router_job_->exact_candidates().empty() &&
-                pager_->turn_state(sequence_id).phase ==
+                pager_->turn_phase(sequence_id) ==
                     llama_kv_pager_turn_phase::query_provisional) {
             pager_query_publication_.generation = pager_->residency(sequence_id).epoch();
             pager_query_publication_.complete = pager_query_publication_.generation != 0;
@@ -4226,7 +4226,7 @@ bool llama_kv_cache::get_kv_pager_router_execution_for_test(
 }
 
 int32_t llama_kv_cache::get_kv_pager_turn_phase_for_test(int32_t sequence_id) const {
-    return pager_ == nullptr ? -1 : int32_t(pager_->turn_state(sequence_id).phase);
+    return pager_ == nullptr ? -1 : int32_t(pager_->turn_phase(sequence_id));
 }
 
 bool llama_kv_cache::kv_pager_history_matches(
@@ -6559,10 +6559,11 @@ void llama_kv_cache::finish_pager_batch(bool graph_succeeded) noexcept {
         // batch has committed pages, so later prompt graphs capture Q over
         // the request's user span instead of remaining in the idle phase.
         try {
-            // begin() only updates an existing map node; do not copy the
-            // retained attention certificate on every prefill batch.
+            // Pending entries live until end_kv_pager_turn. Only an idle
+            // turn can start, so active turns need no cold inventory walk.
             for (const auto & item : pager_pending_turns_) {
-                if (!pager_->exact_page_records(item.first).empty()) {
+                if (pager_->turn_phase(item.first) == llama_kv_pager_turn_phase::idle &&
+                        !pager_->exact_page_records(item.first).empty()) {
                     begin_kv_pager_turn(item.first, item.second.turn_id,
                             item.second.query_start, item.second.query_end,
                             item.second.planned_end, item.second.attention_tokens, item.second.verify_view);

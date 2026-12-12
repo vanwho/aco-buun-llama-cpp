@@ -1658,6 +1658,11 @@ llama_kv_pager_turn_state llama_kv_pager::turn_state(int32_t sequence_id) const 
     return found == turn_states_.end() ? llama_kv_pager_turn_state{} : found->second;
 }
 
+llama_kv_pager_turn_phase llama_kv_pager::turn_phase(int32_t sequence_id) const noexcept {
+    const auto found = turn_states_.find(sequence_id);
+    return found == turn_states_.end() ? llama_kv_pager_turn_phase::idle : found->second.phase;
+}
+
 bool llama_kv_pager::set_request_retention(int32_t sequence_id, int64_t instruction_end,
         const std::vector<std::pair<int64_t, int64_t>> & recent, int64_t query_start, int64_t query_end, int64_t /* planned_end */) {
     if (sequence_id < 0 || instruction_end < 0 || query_start < 0 || snapshot_.geometry.page_tokens == 0) return false;

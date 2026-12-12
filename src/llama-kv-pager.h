@@ -692,6 +692,7 @@ public:
         return residency_.snapshot().for_sequence(sequence_id);
     }
     llama_kv_pager_turn_state turn_state(int32_t sequence_id) const;
+    llama_kv_pager_turn_phase turn_phase(int32_t sequence_id) const noexcept;
     // Request-owned semantic retention. Ranges name native token positions;
     // only bounded host metadata is retained, never another K/V allocation.
     bool set_request_retention(int32_t sequence_id, int64_t instruction_end,
