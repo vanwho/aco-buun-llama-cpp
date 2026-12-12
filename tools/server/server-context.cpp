@@ -1011,6 +1011,17 @@ static bool server_mmproj_defer_restore(
         tokens.find_next_media_chunk(processed - 1).first != nullptr;
 }
 
+// A plain selective cache has only live paged attention. Its logical positions
+// need not correspond to physical slab offsets, even for PARTIAL_ONLY images.
+static bool server_plain_selective_pager(const llama_context * ctx) noexcept {
+    if (!ctx || ctx->kv_pager.mode != llama_kv_pager_mode::selective ||
+            ctx->kv_pager.router == llama_kv_router_mode::qsa) {
+        return false;
+    }
+    const llama_model * model = llama_get_model(ctx);
+    return !llama_model_is_recurrent(model) && !llama_model_is_hybrid(model);
+}
+
 // cache_reuse shifts the attention KV of the target and the draft; a recurrent state cannot follow the splice
 static bool server_can_splice_cache(llama_context * ctx_tgt, llama_context * ctx_dft) {
     const auto can_splice = [](llama_context * ctx) {
@@ -2314,6 +2325,26 @@ struct server_query_checkpoint {
         mtp_carry.clear();
     }
 
+    static bool capture_partial(llama_context * ctx, llama_seq_id seq_id,
+            std::vector<uint8_t> & output, llama_pos * frontier = nullptr) {
+        if (ctx == nullptr) return true;
+        if (frontier != nullptr) {
+            *frontier = llama_memory_seq_pos_max(llama_get_memory(ctx), seq_id);
+        }
+        // Keep the serialization fence even when there is no recurrent
+        // state to copy. The live attention frontier is the checkpoint.
+        if (server_plain_selective_pager(ctx)) {
+            llama_synchronize(ctx);
+            return true;
+        }
+        const size_t bytes = llama_state_seq_get_size_ext(
+            ctx, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (bytes == 0) return false;
+        output.resize(bytes);
+        return llama_state_seq_get_data_ext(ctx, output.data(), bytes,
+            seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == bytes;
+    }
+
     bool capture(llama_context * target, llama_context * draft,
             common_speculative * speculative, llama_seq_id seq_id,
             uint64_t request_id, uint64_t generation, llama_pos begin,
@@ -2339,20 +2370,8 @@ struct server_query_checkpoint {
             return false;
         }
         try {
-            const auto capture_partial = [seq_id](llama_context * ctx,
-                    std::vector<uint8_t> & output, llama_pos & frontier) {
-                if (ctx == nullptr) return true;
-                frontier = llama_memory_seq_pos_max(llama_get_memory(ctx), seq_id);
-                const size_t bytes = llama_state_seq_get_size_ext(
-                    ctx, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                if (bytes == 0) return false;
-                output.resize(bytes);
-                return llama_state_seq_get_data_ext(ctx, output.data(), bytes,
-                    seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == bytes;
-            };
-
-            if (!capture_partial(target, target_recurrent, target_frontier) ||
-                    !capture_partial(draft, draft_recurrent, draft_frontier)) {
+            if (!capture_partial(target, seq_id, target_recurrent, &target_frontier) ||
+                    !capture_partial(draft, seq_id, draft_recurrent, &draft_frontier)) {
                 clear();
                 return false;
             }
@@ -2455,18 +2474,8 @@ struct server_query_checkpoint {
         std::vector<uint8_t> target_undo;
         std::vector<uint8_t> draft_undo;
         try {
-            const auto capture_undo = [seq_id](llama_context * ctx,
-                    std::vector<uint8_t> & output) {
-                if (ctx == nullptr) return true;
-                const size_t bytes = llama_state_seq_get_size_ext(
-                    ctx, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                if (bytes == 0) return false;
-                output.resize(bytes);
-                return llama_state_seq_get_data_ext(ctx, output.data(), bytes,
-                    seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == bytes;
-            };
-            if (!capture_undo(target, target_undo) ||
-                    !capture_undo(draft, draft_undo)) {
+            if (!capture_partial(target, seq_id, target_undo) ||
+                    !capture_partial(draft, seq_id, draft_undo)) {
                 if (failure_reason != nullptr) *failure_reason = "undo_capture";
                 return false;
             }
@@ -2477,6 +2486,7 @@ struct server_query_checkpoint {
 
         const auto restore_partial = [seq_id](llama_context * ctx,
                 const std::vector<uint8_t> & image) {
+            if (server_plain_selective_pager(ctx)) return image.empty();
             return ctx == nullptr || (!image.empty() &&
                 llama_state_seq_set_data_ext(ctx, image.data(), image.size(),
                     seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == image.size());
@@ -13003,6 +13013,23 @@ private:
             batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
         }
 
+        if (server_plain_selective_pager(ctx_tgt)) {
+            // A live prefix can still be reused by removing its suffix. An
+            // off-slot snapshot would also need the pager's physical row map,
+            // cold page contents and routing metadata to rebuild that prefix.
+            if (params_base.cache_ram_mib != 0 || params_base.cache_idle_slots ||
+                    params_base.n_ctx_checkpoints > 0 || params_base.resume ||
+                    !params_base.slot_save_path.empty()) {
+                SRV_WRN("%s\n", "plain selective paging supports live prefix reuse only, "
+                        "disabling prompt snapshots, context checkpoints, resume and slot files");
+            }
+            params_base.cache_ram_mib = 0;
+            params_base.cache_idle_slots = false;
+            params_base.n_ctx_checkpoints = 0;
+            params_base.resume = false;
+            params_base.slot_save_path.clear();
+        }
+
         // may adopt the stored execution identity, which the block below derives from
         resume_open();
 
@@ -20567,6 +20594,13 @@ private:
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
+        }
+
+        if ((task.type == SERVER_TASK_TYPE_SLOT_SAVE || task.type == SERVER_TASK_TYPE_SLOT_RESTORE) &&
+                server_plain_selective_pager(ctx_tgt)) {
+            send_error(task, "Plain selective paging does not support saving or restoring slot images",
+                       ERROR_TYPE_NOT_SUPPORTED);
+            return true;
         }
 
         switch (task.type) {
